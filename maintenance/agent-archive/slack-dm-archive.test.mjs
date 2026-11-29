@@ -78,6 +78,20 @@ for (const override of [{delivery:null},{delivery:'sending'},{delivery:'uncertai
   assert.ok(!check(base,{...state,jobs:{a:{...job,...override}}}));
 }
 assert.ok(!check(base,{jobs:{a:{...job,agentId:null,delivery:null}},conversations:{'dm:123:456':{agentId:'old',updatedAt:now-2*86400000}}}));
+// A terminal failed job (failure recorded, delivery never started) no longer
+// blocks archival once the same 24h quiet window has passed.
+const failedJob = {...job, delivery:null, failure:'任务执行失败：Connection error.'};
+assert.ok(check(base,{...state,jobs:{a:failedJob}}));
+assert.ok(check(base,{jobs:{a:{...failedJob,agentId:null}},conversations:{'dm:123:456':{agentId:'old',updatedAt:now-2*86400000}}}));
+assert.ok(!check(base,{...state,jobs:{a:{...failedJob,updatedAt:now-1000}}}));
+assert.ok(!check(base,{...state,jobs:{a:{...failedJob,followup:{pendingTasks:['x']}}}}));
+assert.ok(!check(base,{...state,jobs:{a:{...failedJob,question:{status:'pending'}}}}));
+// Only delivery=null is exempt: sending/uncertain deliveries stay protected.
+for (const delivery of ['sending','uncertain']) {
+  assert.ok(!check(base,{...state,jobs:{a:{...failedJob,delivery}}}));
+}
+// The failure exemption never weakens the conversation-routing quiet window.
+assert.ok(!check(base,{...state,jobs:{a:failedJob},conversations:{'dm:123:456':{agentId:'old',updatedAt:now-1000}}}));
 assert.throws(() => check(base,{}));
 console.log('all fixture assertions passed');
 

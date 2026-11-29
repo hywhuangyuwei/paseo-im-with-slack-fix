@@ -72,7 +72,13 @@ export function eligible(agent, state, connection, now = Date.now(), explicitTar
     const associated = job.agentId === agent.id ||
       (!job.agentId && job.conversationKey === conversation && state.conversations[conversation]?.agentId === agent.id);
     if (!associated) continue;
-    if (job.delivery !== 'done' || job.followup ||
+    // A failed job that never started delivery is terminal: the IM bridge
+    // excludes jobs with a failure from resume, so no delivery will ever
+    // complete. Treat it as finished after the 24h quiet window below;
+    // sending/uncertain deliveries, followups and pending questions stay
+    // protected either way.
+    const failedTerminal = job.failure && job.delivery === null;
+    if ((!failedTerminal && job.delivery !== 'done') || job.followup ||
         (job.question && job.question.status !== 'answered')) return false;
     // IM-level activity can occur without a prompt reaching the agent yet.
     if (!Number.isFinite(job.updatedAt) || job.updatedAt > now - AGE_MS) return false;

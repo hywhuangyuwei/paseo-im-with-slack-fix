@@ -18,7 +18,7 @@ agent-archive/
 - 无 Slack 连接时正常退出；Slack 连接 ID 无效/重复、路由配置异常或读取失败时失败关闭，不放宽筛选。日志 `matched` 表示标题与 Slack 连接标签都匹配的数量，`eligible` 表示额外通过闲置及保护规则的数量。
 - 最近元数据/用户消息及 IM 会话/job 活动均须至少闲置 24 小时；仅处理 `idle` / `closed` 的 agent。
 - 不以 `requiresAttention`、`attentionReason` 或 `attentionTimestamp` 筛选，未读完成、错误或权限关注标记本身不会阻止归档；即使有标记，仍必须通过其他所有保护。
-- 跳过显式绑定的 agent、未完成/不确定投递、未回答问题和 IM state 中仍有 followup 的 agent。
+- 跳过显式绑定的 agent、未完成/不确定投递、未回答问题和 IM state 中仍有 followup 的 agent。**例外**：`failure` 非空且 `delivery=null` 的 job 对 IM bridge 已是终态（失败任务不会恢复投递），在通过同样的 24 小时静默检查后不再阻止归档；`sending`/`uncertain` 投递、followup 与未答问题保护不受此例外影响。
 - 每次归档前重新读取配置、目录和 IM state，并重新校验标题（中途改名不再匹配则跳过）；使用 CLI `archive`，不传 `--force`。
 
 **边界**：检查与归档并非原子操作，仍有竞态；followup 不覆盖所有后台进程。attention 不再是保护条件，带未读或待关注标记的 agent 也可能被归档。归档保留历史文件，但旧工作区路由线程后续发消息会新建 agent，不能自动沿用旧上下文。每天一次扫描，实际通常闲置 24–48 小时才归档，停机不会补跑。
