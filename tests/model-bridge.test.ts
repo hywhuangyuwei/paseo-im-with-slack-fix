@@ -30,12 +30,17 @@ async function fixture(t: TestContext) {
   const events: string[] = [];
   const deferred: string[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
+  const createdPayloads: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string> }[] = [];
   let createCount = 0;
   let failSwitch = false;
   let confirmSwitch = true;
   let failReceipt = false;
-  function makeAgent(id: string, labels: Record<string, string> = {}, model = DEFAULT_MODEL) {
-    const snapshot = { id, provider: "pi", labels, status: "idle", archivedAt: null, activeTurn: false,
+  function splitSpec(spec: string): { provider: string; model: string } {
+    const slash = spec.indexOf("/");
+    return slash === -1 ? { provider: spec, model: "" } : { provider: spec.slice(0, slash), model: spec.slice(slash + 1) };
+  }
+  function makeAgent(id: string, labels: Record<string, string> = {}, model = DEFAULT_MODEL, provider = "pi") {
+    const snapshot = { id, provider, labels, status: "idle", archivedAt: null, activeTurn: false,
       workspaceId: "ws-1", cwd: "/workspace", runtimeInfo: { model }, pendingPermissions: null };
     const entries: { seqStart: number; seqEnd: number; item: { type: string; messageId: string } }[] = [];
     return {
@@ -50,15 +55,21 @@ async function fixture(t: TestContext) {
     };
   }
   const api = {
-    providers: { snapshot: async () => ({ entries: [{ provider: "pi", models: [
-      { id: DEFAULT_MODEL, label: "Default" }, { id: NEW_MODEL, label: "Argon" },
-      { id: "cloud/sol-a", label: "Sol A" }, { id: "cloud/sol-b", label: "Sol B" },
-    ] }] }) },
+    providers: { snapshot: async () => ({ entries: [
+      { provider: "pi", models: [
+        { id: DEFAULT_MODEL, label: "Default" }, { id: NEW_MODEL, label: "Argon" },
+        { id: "cloud/sol-a", label: "Sol A" }, { id: "cloud/sol-b", label: "Sol B" },
+      ] },
+      { provider: "antigravity", models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }] },
+      { provider: "codex", models: [{ id: "gpt-codex", label: "GPT Codex" }] },
+    ] }) },
     agents: { ref: (id: string) => { const agent = agents.get(id); assert.ok(agent, `missing ${id}`); return agent; } },
     workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: "/workspace" }),
-      agents: { create: async (payload: { config: { provider: string }; labels: Record<string, string> }) => {
+      agents: { create: async (payload: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string> }) => {
+        createdPayloads.push(payload);
         const id = `agent-${++createCount}`;
-        const agent = makeAgent(id, payload.labels, payload.config.provider.slice(3));
+        const parsed = splitSpec(payload.config.provider);
+        const agent = makeAgent(id, payload.labels, parsed.model, parsed.provider);
         agents.set(id, agent);
         return agent;
       } },
@@ -89,7 +100,7 @@ async function fixture(t: TestContext) {
     messageId: id, timestamp: Date.now(), text, trigger: { mention: true, replyToBot: false, command: text.startsWith("!m") },
   });
   const send = async (id: string, text: string, threadId?: string) => { await bridge.handle(message(id, text, threadId)); await queue.idle(); };
-  return { bridge, deps, state, queue, sent, events, agents, config, root, deferred, message, send,
+  return { bridge, deps, state, queue, sent, events, agents, createdPayloads, config, root, deferred, message, send,
     failSwitch: () => { failSwitch = true; }, badConfirmation: () => { confirmSwitch = false; },
     failReceipt: () => { failReceipt = true; } };
 }
@@ -230,20 +241,69 @@ test("bare !m can query a fixed/shared chat without changing it", async (t) => {
   assert.equal(h.events.filter(event => event.startsWith("model:")).length, 1);
 });
 
-test("non-Pi route or actual non-Pi agent refuses without switching/body", async (t) => {
+test("first-message !m switches provider directly on new thread, while existing sessions disallow cross-provider", async (t) => {
   const h = await fixture(t);
   assert.equal(h.config.target?.kind, "workspace");
   if (h.config.target?.kind !== "workspace") return;
-  h.config.target.profile.provider = "codex/model";
-  await h.send("m1", "!m argon\nbody");
-  assert.match(h.sent.at(-1)!.text, /只支持 Pi/);
-  assert.equal(h.agents.size, 0);
-  h.config.target.profile.provider = `pi/${DEFAULT_MODEL}`;
-  await h.send("m2", "first");
-  h.agents.get("agent-1")!.snapshot.provider = "codex";
-  await h.send("m3", "!m argon\nbody");
-  assert.match(h.sent.at(-1)!.text, /只支持 Pi/);
+  h.config.target.profile = {
+    provider: "antigravity/gemini-4-hydrogen",
+    modeId: "auto",
+    thinkingOptionId: "high",
+    systemPrompt: "",
+  };
+
+  // First message on an Antigravity-default workspace creates a Pi agent directly.
+  await h.send("m1", "!m pi argon\nMESSAGE");
+  assert.equal(h.agents.get("agent-1")!.snapshot.provider, "pi");
+  assert.equal(h.agents.get("agent-1")!.snapshot.runtimeInfo.model, NEW_MODEL);
+  assert.equal(h.createdPayloads[0]!.config.modeId, undefined);
+  assert.equal(h.createdPayloads[0]!.config.thinkingOptionId, undefined);
+  assert.equal(h.events[0], `receipt:✅ 已切换模型：pi/${NEW_MODEL}`);
+  assert.equal(h.events[1], `send:agent-1:${NEW_MODEL}:MESSAGE`);
   assert.equal(h.events.some((event) => event.startsWith("model:")), false);
+
+  // Subsequent same-provider switch inside that newly created Pi agent uses setAgentModel.
+  await h.send("m2", "!m sol a\nnext");
+  assert.ok(h.events.includes("model:agent-1:cloud/sol-a"));
+  assert.ok(h.events.includes("send:agent-1:cloud/sol-a:next"));
+
+  // Existing Pi agent cannot cross-switch to another provider mid-conversation.
+  await h.send("m3", "!m hydrogen\nbody");
+  assert.match(h.sent.at(-1)!.text, /已有会话不支持跨 provider 切换/);
+  assert.equal(h.events.some((event) => event.endsWith(":body")), false);
+
+  // New thread without !m still uses the workspace default provider/mode/thinking.
+  await h.send("m4", "ordinary", "thread-2");
+  assert.equal(h.agents.get("agent-2")!.snapshot.provider, "antigravity");
+  assert.equal(h.createdPayloads[1]!.config.modeId, "auto");
+  assert.equal(h.createdPayloads[1]!.config.thinkingOptionId, "high");
+
+  // Existing non-Pi agent still refuses !m.
+  await h.send("m5", "!m argon\nblocked", "thread-2");
+  assert.match(h.sent.at(-1)!.text, /仅支持在首条消息切换 provider/);
+  assert.equal(h.events.some((event) => event.endsWith(":blocked")), false);
+});
+
+test("first-message command-only !m creates target provider agent without prompt", async (t) => {
+  const h = await fixture(t);
+  assert.equal(h.config.target?.kind, "workspace");
+  if (h.config.target?.kind !== "workspace") return;
+  h.config.target.profile.provider = "antigravity/gemini-4-hydrogen";
+
+  await h.send("m1", "!m pi argon");
+  assert.equal(h.agents.get("agent-1")!.snapshot.provider, "pi");
+  assert.equal(h.sent.at(-1)!.text, `✅ 已切换模型：pi/${NEW_MODEL}`);
+  assert.equal(h.events.some((event) => event.startsWith("send:")), false);
+
+  await h.send("m2", "follow-up");
+  assert.ok(h.events.includes(`send:agent-1:${NEW_MODEL}:follow-up`));
+
+  // Also works in reverse: Pi workspace default -> Antigravity on first message.
+  h.config.target.profile.provider = `pi/${DEFAULT_MODEL}`;
+  await h.send("m3", "!m hydrogen\nhi", "thread-2");
+  assert.equal(h.agents.get("agent-2")!.snapshot.provider, "antigravity");
+  assert.equal(h.agents.get("agent-2")!.snapshot.runtimeInfo.model, "gemini-4-hydrogen");
+  assert.ok(h.events.includes("send:agent-2:gemini-4-hydrogen:hi"));
 });
 
 test("fixed/shared agent routes refuse !m to protect other threads", async (t) => {

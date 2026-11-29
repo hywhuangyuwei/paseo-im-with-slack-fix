@@ -80,6 +80,12 @@
 - 新增 `server/pi-model-extension.ts`（并在 `package.json` 声明 `pi.extensions`），通过 `pi.on("input")` 拦截首行 `!m`，使非 IM 的 Paseo / Pi 会话同样支持裸 `!m` 查询、`!m 关键词` 纯切换及 `!m 关键词\n正文` 当轮切换。
 - 精简并统一 IM 桥接（`server/bridge.ts`）与 Pi 扩展（`server/pi-model-extension.ts`）的切换提示为 `formatModelSwitchNotice(modelId)`：`✅ 已切换模型：<modelId>`。
 
+### 首条消息 `!m` 跨 provider 选型（2026-11-29 已部署）
+
+- 放开新 thread 首条消息的 `!m` 范围：尚未创建 agent 时跨全部可用 provider 解析目标模型，通过 `Router.prepare(..., { provider })` 直接按目标 `provider/modelId` 创建独占会话（跨 provider 创建时不沿用默认 profile 的 `modeId`/`thinkingOptionId`），支持纯命令创建与带正文首条触发。
+- 已有会话保持原安全边界：仅允许独占 Pi 会话在 Pi 内热切换，已有非 Pi 会话或对已有会话发起跨 provider 切换均拒绝并保留原会话与正文不发送。
+- Agent participation: autonomous (deployment/push authorized by user); model: `antigravity/gemini-4-hydrogen`。
+
 ### Slack 阶段性正文与 5 秒计时（2026-11-25 已部署）
 
 | 能力 | 实现 / 验证范围 |

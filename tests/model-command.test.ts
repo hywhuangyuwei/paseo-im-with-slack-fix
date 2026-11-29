@@ -5,7 +5,9 @@ import {
   formatCurrentModelNotice,
   formatModelSwitchNotice,
   parseModelCommand,
+  resolveExistingPiModel,
   resolvePiModel,
+  resolveTargetModel,
 } from "../server/model-command.ts";
 import piModelCommandExtension, {
   PASEO_MODEL_NO_TURN_CUSTOM_TYPE,
@@ -26,6 +28,7 @@ const providers = mapProviderChoices([
     { id: "remote/deepseek-v4.1", label: "DeepSeek 4.1 Remote" },
   ] },
   { provider: "codex", models: [{ id: "other/argon", label: "Argon" }] },
+  { provider: "antigravity", models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }] },
 ]);
 
 test("!m first-line parsing: body, no body, CRLF, whitespace, case", () => {
@@ -68,6 +71,33 @@ test("ambiguous/no match/empty/unavailable never select silently", () => {
   assert.throws(() => resolvePiModel("argon", []), /没有可查询/);
   const many = mapProviderChoices([{ provider: "pi", models: Array.from({ length: 12 }, (_, i) => ({ id: `p/model-${i}` })) }]);
   assert.throws(() => resolvePiModel("model", many), /匹配到 12 个[\s\S]*仅列出前 10 个/);
+});
+
+test("resolveTargetModel matches across all providers and disambiguates with provider prefix", () => {
+  assert.deepEqual(resolveTargetModel("pi argon", providers), {
+    providerId: "pi",
+    modelId: "gateway/argon-v1",
+    label: "Argon",
+    spec: "pi/gateway/argon-v1",
+  });
+  assert.deepEqual(resolveTargetModel("hydrogen", providers), {
+    providerId: "antigravity",
+    modelId: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen",
+    spec: "antigravity/gemini-4-hydrogen",
+  });
+  assert.equal(resolveTargetModel("antigravity/gemini-4-hydrogen", providers).spec, "antigravity/gemini-4-hydrogen");
+  assert.equal(resolveTargetModel("pi/local/deepseek-v4.1", providers).spec, "pi/local/deepseek-v4.1");
+  assert.throws(() => resolveTargetModel("argon", providers), /匹配到 2 个可用模型[\s\S]*pi\/gateway\/argon-v1[\s\S]*codex\/other\/argon/);
+  assert.throws(() => resolveTargetModel("missing", providers), /没有找到匹配/);
+  assert.throws(() => resolveTargetModel("argon", []), /没有可查询的可用模型/);
+});
+
+test("resolveExistingPiModel keeps Pi scope and rejects cross-provider targets clearly", () => {
+  assert.equal(resolveExistingPiModel("ARGON", providers).spec, "pi/gateway/argon-v1");
+  assert.throws(() => resolveExistingPiModel("hydrogen", providers), /已有会话不支持跨 provider 切换/);
+  assert.throws(() => resolveExistingPiModel("codex argon", providers), /已有会话不支持跨 provider 切换/);
+  assert.throws(() => resolveExistingPiModel("missing", providers), /没有找到匹配/);
 });
 
 function createExtensionHarness(options?: {

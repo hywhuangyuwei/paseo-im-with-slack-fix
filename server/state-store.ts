@@ -37,7 +37,9 @@ export const jobSchema = z
     agentId: z.string().max(256).nullable().default(null),
     // Optional for old job literals/state files; resolved ID is durable across reloads.
     modelChange: z.object({
+      providerId: z.string().min(1).max(128).optional(),
       modelId: z.string().min(1).max(512),
+      directCreate: z.boolean().optional(),
       applied: z.boolean(),
       notified: z.boolean(),
     }).strict().optional(),

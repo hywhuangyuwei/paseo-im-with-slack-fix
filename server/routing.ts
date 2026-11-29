@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { Connection, Target } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { refreshLinkedAgent } from "./agents.ts";
+import { providerIdOf } from "./model-command.ts";
 import type { StateStore } from "./state-store.ts";
 
 export const CONNECTION_LABEL = "im/connection";
@@ -36,6 +37,7 @@ export class Router {
     state: StateStore,
     conversationKey: string,
     title: string,
+    override?: { provider?: string },
   ): Promise<PrepareResult> {
     const api = await this.api();
     const target = this.targetFor(config, conversationKey);
@@ -90,12 +92,14 @@ export class Router {
       throw new UserFacingError("所选工作区不可用（可能已归档）。");
     }
     const profile = target.profile;
+    const effectiveProvider = override?.provider ?? profile.provider;
+    const sameProvider = providerIdOf(effectiveProvider) === providerIdOf(profile.provider);
     const buildPayload = (idempotencyKey: string) => ({
       idempotencyKey,
       config: {
-        provider: profile.provider,
-        ...(profile.modeId ? { modeId: profile.modeId } : {}),
-        ...(profile.thinkingOptionId ? { thinkingOptionId: profile.thinkingOptionId } : {}),
+        provider: effectiveProvider,
+        ...(sameProvider && profile.modeId ? { modeId: profile.modeId } : {}),
+        ...(sameProvider && profile.thinkingOptionId ? { thinkingOptionId: profile.thinkingOptionId } : {}),
         systemPrompt: profile.systemPrompt,
       },
       labels: { [CONNECTION_LABEL]: config.id, [CONVERSATION_LABEL]: conversationKey },
