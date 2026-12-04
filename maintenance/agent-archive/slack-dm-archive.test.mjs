@@ -154,3 +154,36 @@ test('CLI: connection without dm discovers agent titles; dry-run and pre-archive
     await rm(root, {recursive:true,force:true});
   }
 });
+
+test('CLI: falls back to paseo ls --json when internal CLI utils are absent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'paseo-slack-archive-ls-'));
+  const home = join(root, 'home');
+  const cli = join(root, 'empty-cli');
+  const binary = join(root, 'fake-paseo.cjs');
+  try {
+    const data = join(home, 'plugin-data/paseo-im');
+    await mkdir(join(data, 'connections', id), {recursive:true});
+    await mkdir(cli, {recursive:true});
+    await writeFile(join(data, 'connections.json'), JSON.stringify(config));
+    await writeFile(join(data, 'connections', id, 'state.json'), JSON.stringify(state));
+    const oldId = '5e8a9171-d203-4a49-b141-25003375759d';
+    const lsPayload = [{ ...base, id: oldId, name: base.title, title: undefined }];
+    await writeFile(binary, `#!${process.execPath}
+      if (process.argv.includes('ls')) {
+        process.stdout.write(JSON.stringify(${JSON.stringify(lsPayload)}));
+        process.exit(0);
+      }
+      process.exit(1);
+    `, {mode:0o700});
+    const script = fileURLToPath(new URL('./slack-dm-archive.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, [script, '--dry-run'], {
+      encoding:'utf8', timeout:10000,
+      env:{...process.env,PASEO_HOME:home,PASEO_CLI_DIST:cli,PASEO_BIN:binary},
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /connections=1 agents=1 matched=1 eligible=1/);
+    assert.match(result.stdout, new RegExp(`would-archive id=${oldId}`));
+  } finally {
+    await rm(root, {recursive:true,force:true});
+  }
+});

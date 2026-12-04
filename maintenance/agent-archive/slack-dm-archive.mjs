@@ -3,6 +3,7 @@
 // Default is read-only; pass --apply to change state.
 // This uses the installed Paseo CLI's directory helper because `paseo ls --json`
 // omits labels and activity timestamps. If that internal API changes, fail closed.
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -10,8 +11,16 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const HOME = process.env.PASEO_HOME || join(homedir(), '.paseo');
-const CLI = process.env.PASEO_CLI_DIST || join(homedir(), '.npm-global/lib/node_modules/@getpaseo/cli/dist');
-const PASEO = process.env.PASEO_BIN || join(homedir(), '.npm-global/bin/paseo');
+const CLI = process.env.PASEO_CLI_DIST || (
+  existsSync(join(homedir(), '.local/lib/node_modules/@getpaseo/cli/dist'))
+    ? join(homedir(), '.local/lib/node_modules/@getpaseo/cli/dist')
+    : join(homedir(), '.npm-global/lib/node_modules/@getpaseo/cli/dist')
+);
+const PASEO = process.env.PASEO_BIN || (
+  existsSync(join(homedir(), '.local/bin/paseo'))
+    ? join(homedir(), '.local/bin/paseo')
+    : join(homedir(), '.npm-global/bin/paseo')
+);
 const AGE_MS = 24 * 60 * 60 * 1000;
 
 export function matchesAgentTitle(agent) {
@@ -89,6 +98,30 @@ export function eligible(agent, state, connection, now = Date.now(), explicitTar
 }
 
 async function json(path) { return JSON.parse(await readFile(path, 'utf8')); }
+async function loadAgents() {
+  const clientPath = `${CLI}/utils/client.js`;
+  const dirPath = `${CLI}/utils/agent-directory.js`;
+  if (existsSync(clientPath) && existsSync(dirPath)) {
+    const { connectToDaemon } = await import(clientPath);
+    const { fetchAllAgents } = await import(dirPath);
+    const client = await connectToDaemon({ target: { kind: 'instance', home: HOME }, timeout: 10000 });
+    try {
+      return await fetchAllAgents(client, { filter: { includeArchived: false, includeBackground: true } });
+    } finally { await client.close(); }
+  }
+  const result = spawnSync(PASEO, ['--home', HOME, 'ls', '--global', '--background', '--json'], {
+    encoding: 'utf8', timeout: 15000, maxBuffer: 4 * 1024 * 1024,
+  });
+  if (result.status !== 0 || result.error) {
+    throw new Error(`paseo ls failed (${result.status ?? result.error?.message ?? 'unknown'})`);
+  }
+  const parsed = JSON.parse(result.stdout);
+  if (!Array.isArray(parsed)) throw new Error('Invalid paseo ls --json output');
+  return parsed.map(agent => (
+    agent && typeof agent === 'object' ? { ...agent, title: agent.title ?? agent.name ?? null } : agent
+  ));
+}
+
 async function run() {
   const args = process.argv.slice(2);
   const apply = args.includes('--apply');
@@ -115,43 +148,38 @@ async function run() {
     contexts.set(conn, { statePath, state: await json(statePath),
       explicitTargets: explicitTargetIds(config, conn) });
   }
-  const { connectToDaemon } = await import(`${CLI}/utils/client.js`);
-  const { fetchAllAgents } = await import(`${CLI}/utils/agent-directory.js`);
-  const client = await connectToDaemon({ target: { kind: 'instance', home: HOME }, timeout: 10000 });
   let failed = false;
-  try {
-    const all = await fetchAllAgents(client, { filter: { includeArchived: false, includeBackground: true } });
-    const matched = all.filter(agent => contexts.has(agent.labels?.['im/connection']) && matchesAgentTitle(agent));
-    const candidates = matched.filter(agent => {
-      const conn = agent.labels?.['im/connection'];
-      const context = contexts.get(conn);
-      return context && (!only || agent.id === only) &&
-        eligible(agent, context.state, conn, Date.now(), context.explicitTargets);
+  const all = await loadAgents();
+  const matched = all.filter(agent => contexts.has(agent.labels?.['im/connection']) && matchesAgentTitle(agent));
+  const candidates = matched.filter(agent => {
+    const conn = agent.labels?.['im/connection'];
+    const context = contexts.get(conn);
+    return context && (!only || agent.id === only) &&
+      eligible(agent, context.state, conn, Date.now(), context.explicitTargets);
+  });
+  console.log(`mode=${apply ? 'apply' : 'dry-run'} connections=${connections.length} agents=${all.length} matched=${matched.length} eligible=${candidates.length}`);
+  for (const old of candidates) {
+    if (!apply) { console.log(`would-archive id=${old.id} status=${old.status} updated=${old.updatedAt}`); continue; }
+    // Re-read the complete live directory and IM state immediately before each
+    // operation. Both connection identity and eligibility must still match.
+    const latestConfig = await json(configPath);
+    const conn = old.labels['im/connection'];
+    if (!connectionIds(latestConfig).includes(conn)) throw new Error('Connection changed during run');
+    const explicitTargets = explicitTargetIds(latestConfig, conn);
+    const state = await json(contexts.get(conn).statePath);
+    const current = (await loadAgents()).find(a => a.id === old.id);
+    if (!eligible(current, state, conn, Date.now(), explicitTargets)) { console.log(`skip-changed id=${old.id}`); continue; }
+    // The CLI refuses running agents unless --force is used. Do not use it.
+    const result = spawnSync(PASEO, ['--home', HOME, '--json', 'archive', old.id], {
+      encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024,
     });
-    console.log(`mode=${apply ? 'apply' : 'dry-run'} connections=${connections.length} agents=${all.length} matched=${matched.length} eligible=${candidates.length}`);
-    for (const old of candidates) {
-      if (!apply) { console.log(`would-archive id=${old.id} status=${old.status} updated=${old.updatedAt}`); continue; }
-      // Re-read the complete live directory and IM state immediately before each
-      // operation. Both connection identity and eligibility must still match.
-      const latestConfig = await json(configPath);
-      const conn = old.labels['im/connection'];
-      if (!connectionIds(latestConfig).includes(conn)) throw new Error('Connection changed during run');
-      const explicitTargets = explicitTargetIds(latestConfig, conn);
-      const state = await json(contexts.get(conn).statePath);
-      const current = (await fetchAllAgents(client, { filter: { includeArchived: false, includeBackground: true } })).find(a => a.id === old.id);
-      if (!eligible(current, state, conn, Date.now(), explicitTargets)) { console.log(`skip-changed id=${old.id}`); continue; }
-      // The CLI refuses running agents unless --force is used. Do not use it.
-      const result = spawnSync(PASEO, ['--home', HOME, '--json', 'archive', old.id], {
-        encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024,
-      });
-      if (result.status !== 0 || result.error) {
-        failed = true;
-        console.error(`archive-failed id=${old.id} exit=${result.status ?? 'unknown'}`);
-        continue;
-      }
-      console.log(`archived id=${old.id}`);
+    if (result.status !== 0 || result.error) {
+      failed = true;
+      console.error(`archive-failed id=${old.id} exit=${result.status ?? 'unknown'}`);
+      continue;
     }
-  } finally { await client.close(); }
+    console.log(`archived id=${old.id}`);
+  }
   if (failed) process.exitCode = 1;
 }
 
