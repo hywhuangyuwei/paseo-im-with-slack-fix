@@ -105,6 +105,7 @@ export class Manager {
     for (const attempt of this.attempts.values()) await attempt.session.stop().catch(() => {});
     this.attempts.clear();
     for (const id of [...this.active.keys()]) await this.deactivate(id).catch(() => {});
+    await this.registry.drain();
     await this.daemonConnection?.close().catch(() => {});
     this.daemonConnection = null;
     this.daemonPromise = null;
@@ -416,6 +417,9 @@ export class Manager {
           await this.daemon();
           if (!this.daemonConnection) throw new UserFacingError("本地 Paseo daemon 尚未就绪。");
           await this.daemonConnection.setAgentModel(agentId, modelId);
+        },
+        setDefaultPiModel: async (revision, senderId, modelId) => {
+          await this.registry.setDefaultPiModel(connection.id, revision, senderId, modelId);
         },
         settings: () => this.settings(),
         deferred: { track: (id) => this.deferred.track(id), resolve: (id) => this.deferred.resolve(id) },

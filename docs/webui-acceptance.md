@@ -3,6 +3,12 @@
 前置：daemon 已重启并启用 WebUI（`features.webUi.enabled=true` 已写入 `~/.paseo/config.json`）。
 浏览器打开 `http://127.0.0.1:6767/`。
 
+## IM 会话默认模型验收
+
+- 合入远端新增提交后，默认测试 171/171、Registry 测试 4/4、双侧 typecheck、package/runtime、脱敏与文档链接守卫通过。
+- 本机 `~/ws/validation/paseo-im-model/verify-default.mjs` 使用临时 Registry、记录适配器与独立真实 Pi agent：命令保存新默认，裸 `!m` 查询一致，旧 agent 模型不变，新 agent 读回新默认，时间线无用户 prompt；3 个自建 agent 均已归档。未改生产连接配置，未发送真实 Slack 消息。
+- `paseo plugin reload paseo-im --json` 热重载成功（enabled/running），未重启 daemon。重载后 `im.list` 返回 12 个渠道，Pi choices 可用，Slack running/ready、lastError=null、im.test=true。此检查不是 Slack 消息端到端验收。
+
 ## 2026-11-25 Slack 阶段性回复与 5 秒计时验收
 
 - 修改前 typecheck + 默认 Slack 相关测试 134/134 通过；本轮新增解析器、ProgressSink 和 Bridge 集成测试，覆盖阶段原样保留、同 Thread 顺序、5 秒节拍不重置、短任务补齐、增量/多片段投影、翻页增长、慢网络收尾、重载、不确定发送、普通/带正文 `!m` 超时补发去重及后台续跑共存。

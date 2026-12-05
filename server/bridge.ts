@@ -17,6 +17,7 @@ import { AgentQueue } from "./queue.ts";
 import { splitChunks } from "./format/chunks.ts";
 import { isAuthorized, deniedHint } from "./policy.ts";
 import { createProgressSink, type ProgressSink } from "./progress.ts";
+import { requireDefaultPiTarget } from "./registry.ts";
 import { CONNECTION_LABEL, CONVERSATION_LABEL, Router } from "./routing.ts";
 import { mapProviderChoices } from "./choices.ts";
 import {
@@ -26,6 +27,7 @@ import {
   parseModelCommand,
   providerIdOf,
   resolveExistingPiModel,
+  resolvePiModel,
   resolveTargetModel,
 } from "./model-command.ts";
 import type { Job, StateStore } from "./state-store.ts";
@@ -44,6 +46,7 @@ export interface BridgeDeps {
   queue: AgentQueue;
   daemon: () => Promise<PaseoApi>;
   setAgentModel?: (agentId: string, modelId: string) => Promise<void>;
+  setDefaultPiModel?: (revision: number, senderId: string, modelId: string) => Promise<void>;
   settings: () => Promise<ImSettings>;
   deferred: { track(jobId: string): void; resolve(jobId: string): void };
   followups?: { track(jobId: string): void };
@@ -58,7 +61,7 @@ export function messageIdentity(connectionId: string, messageId: string): string
 
 function isCommandOnlyJob(job: Job): boolean {
   const command = parseModelCommand(job.text);
-  return command !== null && !command.body;
+  return command !== null && (command.setDefault === true || !command.body);
 }
 
 function supersedesFollowup(entry: Job, conversationKey: string): boolean {
@@ -96,8 +99,9 @@ export class Bridge {
       return;
     }
 
+    const command = parseModelCommand(message.text);
     // A reply to a pending question form is control input, never a new task.
-    if (message.replyTo?.id && !parseModelCommand(message.text)) {
+    if (message.replyTo?.id && !command) {
       let matched = Object.values(state.get().jobs).find(
         (job) =>
           job.question !== null &&
@@ -182,6 +186,7 @@ export class Bridge {
         routeKey: null,
         // agentId 不预填：统一由 prepare 解析并负责归档轮换
         agentId: null,
+        ...(command?.setDefault ? { defaultModelRevision: config.revision } : {}),
         dispatch: null,
         after: null,
         answer: null,
@@ -748,10 +753,29 @@ export class Bridge {
     return finished;
   }
 
-  private async answer(job: Job, sink: ProgressSink): Promise<string> {
+  private async setDefaultModel(job: Job, query: string, body: string): Promise<string> {
+    if (body) {
+      throw new UserFacingError("用法：请单独发送 !m 模型关键词 default，不要附带正文。默认模型未修改，正文未发送。");
+    }
+    const config = this.deps.config();
+    requireDefaultPiTarget(config, job.senderId);
+    if (job.defaultModelRevision !== config.revision) {
+      throw new UserFacingError("连接设置已更新，请核对当前默认模型后重新发送命令。");
+    }
+    if (!this.deps.setDefaultPiModel) throw new UserFacingError("当前桥接不支持修改新会话默认模型。");
     const api = await this.deps.daemon();
+    const snapshot = await api.providers.snapshot();
+    const model = resolvePiModel(query, mapProviderChoices(snapshot.entries));
+    this.deps.signal.throwIfAborted();
+    await this.deps.setDefaultPiModel(job.defaultModelRevision, job.senderId, model.id);
+    return `✅ 本 IM 连接新会话的默认模型已设为：pi/${model.id}（已有会话不变）`;
+  }
+
+  private async answer(job: Job, sink: ProgressSink): Promise<string> {
     const command = parseModelCommand(job.text);
     if (command && job.answer) return job.answer;
+    if (command?.setDefault) return this.setDefaultModel(job, command.query, command.body);
+    const api = await this.deps.daemon();
     if (command && !command.query) {
       if (command.body) throw new UserFacingError("用法：!m 单独发送以查询当前模型；如需发送正文，请指定模型关键词或另发一条消息。");
       const target = this.router.targetFor(this.deps.config(), job.conversationKey);

@@ -41,7 +41,16 @@ test("!m first-line parsing: body, no body, CRLF, whitespace, case", () => {
   }
 });
 
-test("only a bare model query gets an independent delivery lane", () => {
+test("a trailing standalone default flag selects connection defaults, not a thread switch", () => {
+  assert.deepEqual(parseModelCommand("  !M sol a\t DEFAULT  "), { query: "sol a", body: "", setDefault: true });
+  assert.deepEqual(parseModelCommand("!m pi/gateway/argon-v1 default\nbody"), { query: "pi/gateway/argon-v1", body: "body", setDefault: true });
+  assert.deepEqual(parseModelCommand("!m default"), { query: "default", body: "" });
+  assert.deepEqual(parseModelCommand("!m gateway/default"), { query: "gateway/default", body: "" });
+  assert.deepEqual(parseModelCommand("!m default argon"), { query: "default argon", body: "" });
+  assert.deepEqual(parseModelCommand("!m argon\ndefault"), { query: "argon", body: "default" });
+});
+
+test("queries and default settings use separate lanes from normal model work", () => {
   for (const text of ["!m", "  !M\t  \r\n\r\n"]) {
     assert.equal(deliveryQueueKey("dm:chat:thread", text), "model-query:dm:chat:thread");
   }
@@ -49,6 +58,7 @@ test("only a bare model query gets an independent delivery lane", () => {
     assert.equal(deliveryQueueKey("dm:chat:thread", text), "conversation:dm:chat:thread");
   }
   assert.equal(deliveryQueueKey("dm:other:thread", "!m"), "model-query:dm:other:thread");
+  assert.equal(deliveryQueueKey("dm:chat:thread", "!m argon default"), "model-default:dm:chat:thread");
 });
 
 test("simple case-insensitive all-term substring matching on Pi ID and label", () => {
@@ -206,6 +216,7 @@ test("Pi extension: errors and non-!m inputs never leak body to old model", asyn
     ["!m\nbody", /单独发送以查询/],
     ["!m sol\nbody", /匹配到 2 个/],
     ["!m missing\nbody", /没有找到匹配/],
+    ["!m sol a default", /仅支持 Paseo IM 连接/],
   ] as const) {
     const res = await h.sendInput(text);
     assert.deepEqual(res, { action: "handled" });

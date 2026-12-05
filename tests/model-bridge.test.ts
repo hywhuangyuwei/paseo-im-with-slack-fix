@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { Bridge, messageIdentity, type BridgeDeps } from "../server/bridge.ts";
 import { AgentQueue } from "../server/queue.ts";
+import { Registry } from "../server/registry.ts";
 import { Router, CONNECTION_LABEL, CONVERSATION_LABEL } from "../server/routing.ts";
 import { StateStore } from "../server/state-store.ts";
 import { connectionSchema, emptyPolicy } from "../shared/config.ts";
@@ -25,6 +26,9 @@ async function fixture(t: TestContext) {
     target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: `pi/${DEFAULT_MODEL}`, systemPrompt: "" } },
     policy: { ...emptyPolicy(), invocation: "all", directMessages: "everyone" }, bindings: {}, revision: 0,
   });
+  const registry = new Registry(join(root, "connections.json"));
+  await registry.add(config);
+  const currentConfig = () => registry.get(CONNECTION_ID)!;
   const queue = new AgentQueue();
   const sent: OutboundText[] = [];
   const events: string[] = [];
@@ -76,7 +80,10 @@ async function fixture(t: TestContext) {
     }) },
   } as unknown as PaseoApi;
   const deps: BridgeDeps = {
-    connectionId: CONNECTION_ID, config: () => config, state, queue, daemon: async () => api,
+    connectionId: CONNECTION_ID, config: currentConfig, state, queue, daemon: async () => api,
+    setDefaultPiModel: async (revision, senderId, modelId) => {
+      await registry.setDefaultPiModel(CONNECTION_ID, revision, senderId, modelId);
+    },
     setAgentModel: async (id, model) => {
       events.push(`model:${id}:${model}`);
       if (failSwitch) throw new Error("switch rejected");
@@ -100,7 +107,8 @@ async function fixture(t: TestContext) {
     messageId: id, timestamp: Date.now(), text, trigger: { mention: true, replyToBot: false, command: text.startsWith("!m") },
   });
   const send = async (id: string, text: string, threadId?: string) => { await bridge.handle(message(id, text, threadId)); await queue.idle(); };
-  return { bridge, deps, state, queue, sent, events, agents, createdPayloads, config, root, deferred, message, send,
+  return { bridge, deps, state, queue, sent, events, agents, createdPayloads,
+    get config() { return currentConfig(); }, registry, root, deferred, message, send,
     failSwitch: () => { failSwitch = true; }, badConfirmation: () => { confirmSwitch = false; },
     failReceipt: () => { failReceipt = true; } };
 }
@@ -152,6 +160,115 @@ test("bare !m on a new thread reports defaults without creating an agent", async
   assert.equal(h.agents.size, 0);
   assert.equal(h.state.job("m1")?.modelChange, undefined);
   assert.equal(h.state.job("m1")?.dispatch, null);
+});
+
+test("!m default persists the connection profile; only a newly created default-route agent inherits it", async (t) => {
+  const h = await fixture(t);
+  h.config.policy.operators = ["user-1"];
+  if (h.config.target?.kind !== "workspace") throw new Error("missing workspace");
+  h.config.target.profile.systemPrompt = "fixture prompt";
+  h.config.bindings["dm:chat-1:thread-explicit"] = structuredClone(h.config.target);
+  await h.send("m1", "before");
+  const before = structuredClone(h.config);
+  assert.equal(before.target?.kind, "workspace");
+  const eventCount = h.events.length;
+  await h.send("m2", "!m argon default", "thread-2");
+  assert.deepEqual(h.events.slice(eventCount), [`receipt:✅ 本 IM 连接新会话的默认模型已设为：pi/${NEW_MODEL}（已有会话不变）`]);
+  assert.equal(h.sent.at(-1)?.threadId, "thread-2");
+  assert.equal(h.state.job("m2")?.agentId, null);
+  assert.equal(h.state.job("m2")?.dispatch, null);
+  assert.equal(h.state.job("m2")?.delivery, "done");
+  assert.equal(h.agents.size, 1);
+
+  await h.send("m2", "!m argon default", "thread-2");
+  assert.equal(h.events.length, eventCount + 1);
+  const reloaded = new Registry(join(h.root, "connections.json"));
+  await reloaded.load();
+  const saved = reloaded.get(CONNECTION_ID)!;
+  assert.deepEqual(saved, { ...before, revision: 1,
+    target: { ...before.target, profile: { ...before.target.profile, provider: `pi/${NEW_MODEL}` } },
+  });
+  await h.send("m3", "!m", "thread-2");
+  assert.equal(h.sent.at(-1)?.text, `当前模型（新会话默认）：pi/${NEW_MODEL}`);
+  await h.send("m4", "existing");
+  await h.send("m5", "new", "thread-2");
+  await h.send("m6", "explicit", "thread-explicit");
+  assert.ok(h.events.includes(`send:agent-1:${DEFAULT_MODEL}:existing`));
+  assert.ok(h.events.includes(`send:agent-2:${NEW_MODEL}:new`));
+  assert.ok(h.events.includes(`send:agent-3:${DEFAULT_MODEL}:explicit`));
+});
+
+test("!m default checks operator and default route, rejects body and unresolved models", async (t) => {
+  const h = await fixture(t);
+  const target = h.config.target;
+  const api = await h.deps.daemon();
+  const catalog = t.mock.method(api.providers, "snapshot", api.providers.snapshot);
+  await h.send("m1", "!m argon default");
+  assert.match(h.sent.at(-1)!.text, /只有本 IM 连接的操作员/);
+  h.config.policy.operators = ["user-1"];
+  await h.send("m2", "!m argon default\nbody");
+  assert.match(h.sent.at(-1)!.text, /不要附带正文/);
+  h.config.target = { kind: "agent", agentId: "fixed-agent", sharedHistory: true };
+  await h.send("m3", "!m argon default");
+  assert.match(h.sent.at(-1)!.text, /默认消息去向必须是使用 Pi 的工作区/);
+  assert.equal(catalog.mock.callCount(), 0);
+  h.config.target = target;
+  await h.send("m4", "!m sol default");
+  assert.match(h.sent.at(-1)!.text, /匹配到 2 个/);
+  await h.send("m5", "!m missing default");
+  assert.match(h.sent.at(-1)!.text, /没有找到匹配/);
+  assert.equal(h.config.revision, 0);
+  assert.deepEqual(h.events.filter((event) => !event.startsWith("receipt:")), []);
+  assert.equal(h.agents.size, 0);
+});
+
+test("!m default completes while the same thread is busy, without changing its active agent", async (t) => {
+  const h = await fixture(t);
+  h.config.policy.operators = ["user-1"];
+  await h.send("m1", "before");
+  const agent = h.agents.get("agent-1")!;
+  const gate = Promise.withResolvers<Awaited<ReturnType<typeof agent.waitForFinish>>>();
+  const entered = Promise.withResolvers<void>();
+  agent.waitForFinish = () => { entered.resolve(); return gate.promise; };
+  await h.bridge.handle(h.message("m2", "slow prompt"));
+  await entered.promise;
+  try {
+    await h.bridge.handle(h.message("m3", "!m argon default"));
+    await h.queue.run("model-default:dm:chat-1:thread-1", async () => {});
+    assert.equal(h.state.job("m3")?.delivery, "done");
+    assert.equal(h.state.job("m2")?.delivery, null);
+    assert.equal(agent.snapshot.runtimeInfo.model, DEFAULT_MODEL);
+    assert.equal(h.events.some(event => event.startsWith("model:")), false);
+  } finally {
+    gate.resolve({ status: "idle", final: null, error: null, lastMessage: "slow answer" });
+  }
+});
+
+test("!m default cannot clobber a newer setting while resolving the catalog or on recovery", async (t) => {
+  const h = await fixture(t);
+  h.config.policy.operators = ["user-1"];
+  const api = await h.deps.daemon();
+  const snapshot = await api.providers.snapshot();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<typeof snapshot>();
+  api.providers.snapshot = () => { entered.resolve(); return release.promise; };
+  await h.bridge.handle(h.message("m1", "!m argon default"));
+  try {
+    await entered.promise;
+    await h.registry.setDefaultPiModel(CONNECTION_ID, 0, "user-1", "cloud/sol-a");
+  } finally {
+    release.resolve(snapshot);
+  }
+  await h.queue.idle();
+  assert.match(h.sent.at(-1)!.text, /其他客户端修改/);
+  await h.state.mutate((draft) => { draft.jobs.m1 = { ...draft.jobs.m1!, failure: null, answer: null }; });
+  await h.state.load();
+  assert.equal(h.state.job("m1")?.defaultModelRevision, 0);
+  await h.bridge.rerunQueued("m1");
+  assert.match(h.sent.at(-1)!.text, /连接设置已更新/);
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.provider, "pi/cloud/sol-a");
+  assert.equal(h.config.revision, 1);
+  assert.equal(h.agents.size, 0);
 });
 
 test("bare !m reports the switched model without discovery, switch, or generation", async (t) => {

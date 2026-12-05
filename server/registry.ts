@@ -1,8 +1,20 @@
 import type { Connection } from "../shared/config.ts";
-import { maxConnections, registryDocumentSchema } from "../shared/config.ts";
+import { maxConnections, profileSchema, registryDocumentSchema } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { atomicWrite, readJson, WriteChain } from "./files.ts";
 import { registryPath } from "./paths.ts";
+
+export function requireDefaultPiTarget(connection: Connection, senderId: string) {
+  if (!connection.enabled) throw new UserFacingError("连接已停用，默认模型未修改。");
+  if (!connection.policy.operators.includes(senderId)) {
+    throw new UserFacingError("只有本 IM 连接的操作员（operator）可以修改新会话的默认模型。");
+  }
+  const target = connection.target;
+  if (target?.kind !== "workspace" || !target.profile.provider.startsWith("pi/")) {
+    throw new UserFacingError("连接的默认消息去向必须是使用 Pi 的工作区，默认模型未修改。");
+  }
+  return target;
+}
 
 /** Durable connection registry. Secrets never live here; config writes carry an
  * optimistic revision so two clients cannot clobber each other's edits. */
@@ -41,18 +53,44 @@ export class Registry {
     });
   }
 
-  async replace(next: Connection): Promise<Connection> {
-    return this.chain.run(() => {
-      const index = this.document.connections.findIndex((entry) => entry.id === next.id);
+  replace(next: Connection): Promise<Connection> {
+    return this.edit(next.id, next.revision, () => next);
+  }
+
+  setDefaultPiModel(id: string, revision: number, senderId: string, modelId: string): Promise<Connection> {
+    return this.edit(id, revision, (current) => {
+      const target = requireDefaultPiTarget(current, senderId);
+      const provider = `pi/${modelId}`;
+      if (target.profile.provider === provider) return undefined;
+      const profile = profileSchema.safeParse({ ...target.profile, provider });
+      if (!profile.success) throw new UserFacingError("模型 ID 无法保存到工作区配置，默认模型未修改。");
+      // Do not use the route-changing save RPC: live agent bindings must stay put.
+      return { ...current, target: { ...target, profile: profile.data } };
+    });
+  }
+
+  private edit(id: string, revision: number, update: (current: Connection) => Connection | undefined): Promise<Connection> {
+    return this.chain.run(async () => {
+      const index = this.document.connections.findIndex((entry) => entry.id === id);
       if (index < 0) throw new UserFacingError("连接不存在。");
       const current = this.document.connections[index]!;
-      if (current.revision !== next.revision) {
+      if (current.revision !== revision) {
         throw new UserFacingError("设置已在其他客户端修改，请刷新后重试。");
       }
-      const updated = { ...next, revision: next.revision + 1 } as Connection;
-      this.document.connections[index] = updated;
-      return atomicWrite(this.path, this.document).then(() => updated);
+      const next = update(current);
+      if (!next) return current;
+      const updated = { ...next, revision: revision + 1 };
+      const connections = this.document.connections.slice();
+      connections[index] = updated;
+      const document = { ...this.document, connections };
+      await atomicWrite(this.path, document);
+      this.document = document;
+      return updated;
     });
+  }
+
+  drain(): Promise<void> {
+    return this.chain.drain();
   }
 
   /** Bump revision only when a field the user does not edit changes (status bookkeeping). */

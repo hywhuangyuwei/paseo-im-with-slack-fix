@@ -76,6 +76,7 @@ paseo plugin add /absolute/path/to/paseo-im
 - **已有会话**仍仅支持在**工作区自动创建、当前 thread 独占的 Pi agent**内切换 Pi 模型；已有/共享聊天或已有非 Pi 会话拒绝跨 provider / 热切换，避免影响其他 thread 或破坏上下文。无 thread 的渠道按其 IM 会话范围生效。
 - 带参数的 `!m 模型关键词` 与普通消息共用队列；正在执行的任务不被中断，轮到这条消息才切换。若前一任务等待权限/回答，请先在 Paseo 中处理。重载后使用持久化的完整模型 ID，不重新模糊猜测；裸 `!m` 的查询恢复与模型任务分开，不覆盖未完成的模型回复。
 - 切换保留同一 agent 和历史，不改工作区默认配置，也不额外修改思考等级。渠道原有 @/回复及访问策略仍然生效。
+- **设置新会话默认模型**：操作员（operator）单独发送 `!m <关键词> default`，例如 `!m 4.1 local default`。仅更新本 IM 连接的默认 Pi 工作区模型，保存后从下一次按默认路由创建 agent 时生效；已有会话、显式绑定的路由和 Paseo / Pi 全局默认不变。此命令不接受正文，也不会创建 agent 或触发生成。想核对新默认模型，可在尚未创建 agent 的新 thread 发送裸 `!m`。
 - **Pi 扩展（与 IM 无关的 Paseo / Pi 会话）**：`server/pi-model-extension.ts` 复用同一套 `!m` 解析、匹配与切换提示（`✅ 已切换模型：<modelId>`）；软链到 `~/.pi/agent/extensions/` 或加入 `~/.pi/agent/settings.json` 的 `extensions` 后，在 Paseo Web/App/CLI 的 Pi 会话中同样支持首行 `!m` 查询、纯切换与带正文当轮切换。
 
 ## 访问与安全

@@ -35,6 +35,8 @@ export const jobSchema = z
     text: z.string().max(20_000).nullable().default(null),
     routeKey: z.string().max(400).nullable().default(null),
     agentId: z.string().max(256).nullable().default(null),
+    // Revision at admission prevents replay from overwriting a newer connection setting.
+    defaultModelRevision: z.number().int().nonnegative().optional(),
     // Optional for old job literals/state files; resolved ID is durable across reloads.
     modelChange: z.object({
       providerId: z.string().min(1).max(128).optional(),
@@ -201,7 +203,7 @@ export class StateStore {
    * killed in the conversation/agent queue or before the sent mark) and
    * dispatched-never-answered (dispatch "sent"). Newest per delivery lane —
    * older model jobs are superseded by the conversation's later answer, but
-   * read-only model queries cannot supersede unfinished model work. Jobs with
+   * standalone model queries/settings cannot supersede unfinished model work. Jobs with
    * a pending question await user input, not delivery, and are excluded. */
   resumableJobs(): Job[] {
     const picked = new Map<string, Job>();

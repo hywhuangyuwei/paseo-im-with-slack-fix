@@ -4,6 +4,7 @@ import type { ProviderChoice } from "./choices.ts";
 export interface ModelCommand {
   query: string;
   body: string;
+  setDefault?: true;
 }
 
 export interface ResolvedModel {
@@ -31,15 +32,20 @@ export function parseModelCommand(text: string | null | undefined): ModelCommand
   if (!text) return null;
   const [first = "", ...rest] = text.replace(/\r\n/g, "\n").split("\n");
   const match = /^!m(?:[\t ]+(.*))?[\t ]*$/i.exec(first.trim());
-  return match ? { query: (match[1] ?? "").trim(), body: rest.join("\n").trim() } : null;
+  if (!match) return null;
+  const query = (match[1] ?? "").trim();
+  const body = rest.join("\n").trim();
+  const defaultQuery = /^(.+?)\s+default$/i.exec(query);
+  return defaultQuery ? { query: defaultQuery[1]!, body, setDefault: true } : { query, body };
 }
 
-/** Only a bare read-only query may bypass model work; switches stay ordered.
- * Recovery uses the same lane so a query cannot supersede an unfinished turn. */
+/** Connection settings and read-only queries do not wait for model turns.
+ * Recovery uses the same lanes so neither can supersede an unfinished turn. */
 export function deliveryQueueKey(conversationKey: string, text: string | null | undefined): string {
   const command = parseModelCommand(text);
-  const lane = command && !command.query && !command.body ? "model-query" : "conversation";
-  return `${lane}:${conversationKey}`;
+  if (command?.setDefault) return `model-default:${conversationKey}`;
+  if (command && !command.query && !command.body) return `model-query:${conversationKey}`;
+  return `conversation:${conversationKey}`;
 }
 
 function collectModelCandidates(providers: ProviderChoice[], providerFilter?: string): ResolvedModel[] {

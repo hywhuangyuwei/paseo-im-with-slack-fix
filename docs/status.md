@@ -54,6 +54,16 @@
 - 本机 Paseo 0.15.4 热重载成功，插件 enabled/running；重载后 im.list=12 渠道、Pi choices 可用，Slack running/ready=true、lastError=null、im.test=true。未重启 daemon，未修改归档定时任务。
 - 默认门禁 118/118 通过；真实 Pi 使用独立测试 agent 验证模型切换读回、同 thread 复用、新 thread 默认隔离及纯命令无生成，验收 agent 已归档。未修改现有 IM 聊天模型，未发送真实 Slack 用户消息；详情见 `docs/webui-acceptance.md` 的本轮记录。
 
+### IM 连接的新会话默认模型
+
+| 能力 | 状态 | 范围 / 验证 |
+| --- | --- | --- |
+| `!m 关键词 default` | ✅ 已热重载，独立 Pi 验收通过 | 仅连接 operator 可用；持久化更新连接默认 Pi 工作区的模型 ID，不改既有会话、显式路由或全局设置。 |
+
+- 单独发送，不接受正文。配置写入使用连接 revision 乐观锁，配置已变更时旧命令（包括重载恢复）不能覆盖新值。裸 `!m` 在未创建 agent 的新 thread 显示更新后的默认模型。
+- 合入远端后，双侧 typecheck、默认测试 171/171、Registry 测试 4/4、package/runtime 检查及脱敏/文档链接守卫通过。独立 Pi 验收确认新会话使用新默认、既有会话不变；本机热重载后 Slack 健康检查通过，未进行真实 Slack 消息端到端验收。见 `docs/webui-acceptance.md`。
+- Agent participation: autonomous (deployment/push authorized by user); model: `nv-infer/openai/openai/gpt-6.2-sol`.
+
 ### 2026-11-17 同 Thread 跨轮后台续跑 `pendingTasks` 交接修复
 
 - 保持每会话最多单个活跃 `followup` watcher 的不变量；同会话同 `agentId` 的新消息完成首轮投递时，先将前序 `followup` 追平至新消息 `after` 游标，再将未消费的 `pendingTasks` 交接给新 Job 并清空旧 `followup`。

@@ -103,6 +103,9 @@ export default function piModelCommandExtension(pi: PiExtensionApi): void {
     if (!command) return { action: "continue" };
 
     try {
+      if (command.setDefault) {
+        throw new UserFacingError("!m 模型关键词 default 仅支持 Paseo IM 连接，不会修改 Pi 全局设置。");
+      }
       if (!command.query) {
         if (command.body) {
           throw new UserFacingError("用法：!m 单独发送以查询当前模型；如需发送正文，请指定模型关键词或另发一条消息。");
