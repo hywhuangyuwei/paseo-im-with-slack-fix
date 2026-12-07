@@ -26,8 +26,8 @@
 A✅ B✅（退避/409 终止/stop）C✅（批量去重入库+媒体落盘+callback_query）D✅（分块/HTML 渲染×6/回复）E⚠️（编辑在主链路覆盖，无独立用例）F— G❌（isAdmin/leaveChat/sendChatAction/setMyCommands 兜底未测）H✅（游标+seen）I✅（429/409/401）J✅（HTML 转义/链接协议过滤/语言标注）
 **缺口**：sendPhoto/sendDocument multipart 独立断言；sendChatAction；setMyCommands 失败仅告警路径；isAdmin/leaveChat。
 
-### slack（30 用例）
-A✅ B✅（退避/断线重连恢复；每次 hello 上报就绪、旧 generation/stop 不再上报，Manager 清错与 start 竞态回归）C✅（过滤/replyToBot/去重落盘）D✅（mrkdwn/fence/thread_ts/messageId/三步上传/markdown 回退/editMessage not_modified）E✅（startStream→append→stop + 回退）F— G— H✅ I✅（429/invalid_auth）J✅（mrkdwn 转换/chunks）
+### slack（40 用例）
+A✅ B✅（退避/断线重连恢复；每次 hello 上报就绪、旧 generation/stop 不再上报，Manager 清错与 start 竞态回归）C✅（过滤/replyToBot/去重落盘）D✅（mrkdwn/fence/thread_ts/messageId/三步上传/markdown 回退/editMessage not_modified）E✅（startStream→append→stop + 回退）F— G— H✅ I✅（429/invalid_auth）J✅（mrkdwn 转换/chunks/App Home `app_home_opened`→`views.publish` 模型概览与分块）
 **共享桥接控制命令**：`tests/model-bridge.test.ts` 覆盖裸 `!m` 在模型完成 Promise 未释放时已回发原 thread、带参数切换仍排队、`edit`/`stream` 进度渠道切换回执先于进度占位与最终响应消息、授权/去重及重载恢复；独立 Pi + recorder channel 与热重载 Slack 健康验收见 `docs/webui-acceptance.md`。真实 Slack 消息端到端优先回执未测。
 **阶段正文与计时**：`tests/staged-replies.test.ts` / `tests/staged-bridge.test.ts` 覆盖增量尾行不封存、后续工具/新正文确认边界、原输入身份隔离、重叠投影分页、5 秒节拍不重置、阶段轮转顺序/分块/原 thread、慢请求与最终收尾竞态、重载防重及不确定投递。另覆盖同 ID 多投影片段聚合、无模型 ID 工具图片排除、翻页间正文增长及普通/带正文 `!m` 超时补发的阶段去重/补齐；后台续跑仍保持原有最终回复机制。
 **缺口**：interactive envelope 只 ACK 分支；completeUploadExternal 失败分支。

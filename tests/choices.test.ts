@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { mapProviderChoices } from "../server/choices.ts";
+import { mapProviderChoices, readPiOutputPrices } from "../server/choices.ts";
 
 test("过滤 unavailable 与无模型 provider", () => {
   const providers = mapProviderChoices([
@@ -47,4 +50,33 @@ test("label 缺省回退 id/provider", () => {
   assert.equal(providers[0]?.models[0]?.label, "m1");
   assert.equal(providers[1]?.label, "P2 标签");
   assert.equal(providers[1]?.models[0]?.label, "M2 标签");
+});
+
+test("readPiOutputPrices：读取 models.json 的 cost.output 并容错缺失或损坏文件", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-choices-test-"));
+  try {
+    const file = join(dir, "models.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        providers: {
+          "self-google": {
+            models: [{ id: "gemini-4-hydrogen", cost: { input: 1.5, output: 7.5 } }],
+          },
+          "nv-openrouter": {
+            models: [{ id: "deepseek/deepseek-v4.1-flash-1017", cost: { output: 0 } }],
+          },
+          broken: { models: [{ id: "bad", cost: { output: -1 } }, { id: "no-cost" }] },
+        },
+      }),
+    );
+    const prices = await readPiOutputPrices(file);
+    assert.equal(prices.get("self-google/gemini-4-hydrogen"), 7.5);
+    assert.equal(prices.get("nv-openrouter/deepseek/deepseek-v4.1-flash-1017"), 0);
+    assert.equal(prices.has("broken/bad"), false);
+    assert.equal(prices.has("broken/no-cost"), false);
+    assert.equal((await readPiOutputPrices(join(dir, "missing.json"))).size, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

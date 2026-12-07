@@ -26,6 +26,7 @@ import { sleep, WriteChain } from "../../files.ts";
 import { defaultConfigure, requireFields } from "../configure.ts";
 import type {
   AdapterContext,
+  AdapterModelSummary,
   ChannelAdapter,
   ChannelDefinition,
   ConfiguredFields,
@@ -47,6 +48,7 @@ import {
   slackEventPayloadSchema,
   slackHistorySchema,
   slackSocketEnvelopeSchema,
+  type SlackEvent,
   type SlackRestResponse,
 } from "./schema.ts";
 import {
@@ -118,6 +120,234 @@ function asText(value: unknown): string | undefined {
 
 function asError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
+}
+
+function escapeSlackMrkdwn(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function escapeInlineCode(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/`/g, "'");
+}
+
+function escapeBoldText(value: string): string {
+  return escapeSlackMrkdwn(value).replace(/\*/g, "·");
+}
+
+function sanitizeCodeCell(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").replace(/`/g, "'").trim();
+}
+
+function displayWidth(value: string): number {
+  let width = 0;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    width += code > 0xff ? 2 : 1;
+  }
+  return width;
+}
+
+function padEndWidth(value: string, targetWidth: number): string {
+  const gap = targetWidth - displayWidth(value);
+  return gap > 0 ? `${value}${" ".repeat(gap)}` : value;
+}
+
+function padStartWidth(value: string, targetWidth: number): string {
+  const gap = targetWidth - displayWidth(value);
+  return gap > 0 ? `${" ".repeat(gap)}${value}` : value;
+}
+
+function formatOutputPrice(price?: number): string {
+  if (price === undefined || !Number.isFinite(price) || price < 0) return "-";
+  const roundedTwo = Math.round(price * 100);
+  if (Math.abs(price * 100 - roundedTwo) < 1e-6) {
+    return `$${(roundedTwo / 100).toFixed(2)}/M`;
+  }
+  const fixed = Number(price.toFixed(4)).toString();
+  return `$${fixed}/M`;
+}
+
+const MAX_HOME_SECTION_CHARS = 2_600;
+const MAX_HOME_BLOCKS = 96;
+
+function fallbackModelSummary(config: SlackConnection): AdapterModelSummary {
+  if (config.target?.kind === "workspace") {
+    return {
+      defaultModel: config.target.profile.provider,
+      targetKind: "workspace",
+      providers: [],
+    };
+  }
+  return {
+    defaultModel: null,
+    targetKind: config.target?.kind ?? null,
+    providers: [],
+  };
+}
+
+function findDefaultModelMeta(
+  summary: AdapterModelSummary,
+): { label: string | null; outputPrice?: number } {
+  if (!summary.defaultModel) return { label: null };
+  for (const provider of summary.providers) {
+    for (const model of provider.models) {
+      if (`${provider.id}/${model.id}` === summary.defaultModel) {
+        return {
+          label: model.label && model.label !== model.id ? model.label : null,
+          outputPrice: model.outputPrice,
+        };
+      }
+    }
+  }
+  return { label: null };
+}
+
+function pushProviderTableSections(
+  blocks: Record<string, unknown>[],
+  provider: AdapterModelSummary["providers"][number],
+  defaultModel: string | null,
+): boolean {
+  const rows = provider.models.map((model) => {
+    const spec = `${provider.id}/${model.id}`;
+    return {
+      isDefault: defaultModel === spec,
+      name: sanitizeCodeCell(model.label || model.id),
+      price: formatOutputPrice(model.outputPrice),
+      id: sanitizeCodeCell(model.id),
+    };
+  });
+  const nameWidth = Math.max("MODEL".length, ...rows.map((row) => displayWidth(row.name)));
+  const priceWidth = Math.max("OUTPUT".length, ...rows.map((row) => displayWidth(row.price)));
+  const idWidth = Math.min(36, Math.max("ID".length, ...rows.map((row) => displayWidth(row.id))));
+  const tableHeader = [
+    `  ${padEndWidth("MODEL", nameWidth)}  ${padStartWidth("OUTPUT", priceWidth)}  ID`,
+    `  ${"-".repeat(nameWidth)}  ${"-".repeat(priceWidth)}  ${"-".repeat(idWidth)}`,
+  ];
+  const hasDefault = rows.some((row) => row.isDefault);
+  const titleLine = `*${escapeBoldText(provider.label)}*  \`${escapeInlineCode(provider.id)}\`  ·  ${provider.models.length} 个模型${hasDefault ? "  ·  * 为当前默认" : ""}`;
+  const formattedRows = rows.map(
+    (row) =>
+      `${row.isDefault ? "* " : "  "}${padEndWidth(row.name, nameWidth)}  ${padStartWidth(row.price, priceWidth)}  ${row.id}`,
+  );
+
+  let chunkLines: string[] = [];
+  let firstChunk = true;
+  const flushChunk = (): boolean => {
+    if (!chunkLines.length) return true;
+    if (blocks.length >= MAX_HOME_BLOCKS) return false;
+    const prefix = firstChunk ? `${titleLine}\n` : `${titleLine}（续）\n`;
+    const body = `${prefix}\`\`\`\n${[...tableHeader, ...chunkLines].join("\n")}\n\`\`\``;
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: body } });
+    chunkLines = [];
+    firstChunk = false;
+    return true;
+  };
+
+  for (const rowLine of formattedRows) {
+    const prefix = firstChunk ? `${titleLine}\n` : `${titleLine}（续）\n`;
+    const candidate = `${prefix}\`\`\`\n${[...tableHeader, ...chunkLines, rowLine].join("\n")}\n\`\`\``;
+    if (candidate.length > MAX_HOME_SECTION_CHARS && chunkLines.length > 0) {
+      if (!flushChunk()) return false;
+    }
+    chunkLines.push(rowLine);
+  }
+  return flushChunk();
+}
+
+function buildHomeTabView(
+  userId: string,
+  connectionName: string,
+  teamId: string,
+  summary: AdapterModelSummary,
+): Record<string, unknown> {
+  const safeName = escapeBoldText(connectionName.trim() || "Slack");
+  const infoParts = [`👋 <@${userId}>`, `连接：*${safeName}*`];
+  if (teamId && teamId !== "__pending__") {
+    infoParts.push(`工作区：\`${escapeInlineCode(teamId)}\``);
+  }
+  infoParts.push("输出价格单位：USD / 1M tokens");
+
+  const defaultHeading =
+    summary.targetKind === "agent"
+      ? "*默认模型（当前绑定会话）*"
+      : summary.targetKind === "workspace"
+        ? "*默认模型（新会话）*"
+        : "*默认模型*";
+  const defaultMeta = findDefaultModelMeta(summary);
+  let defaultBody = "_尚未配置消息去向，请在 Paseo → IM 中选择工作区或会话。_";
+  if (summary.defaultModel) {
+    const tokens = [defaultMeta.label ? `⭐ *${escapeBoldText(defaultMeta.label)}*` : "⭐"];
+    if (defaultMeta.outputPrice !== undefined) {
+      tokens.push(`\`输出 ${formatOutputPrice(defaultMeta.outputPrice)}\``);
+    }
+    tokens.push(`\`${escapeInlineCode(summary.defaultModel)}\``);
+    defaultBody = tokens.join("   ");
+  }
+
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: "header",
+      text: {
+        type: "plain_text",
+        text: "✨ Paseo IM · 模型概览",
+        emoji: true,
+      },
+    },
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `${defaultHeading}\n${defaultBody}`,
+      },
+    },
+    { type: "divider" },
+  ];
+
+  let truncated = false;
+  if (!summary.providers.length) {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: "*可用模型*\n_暂无可用模型_",
+      },
+    });
+  } else {
+    for (const provider of summary.providers) {
+      if (!pushProviderTableSections(blocks, provider, summary.defaultModel)) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  if (truncated) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: "_模型较多，已截断部分展示。_" }],
+    });
+  }
+
+  blocks.push(
+    { type: "divider" },
+    {
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: "💡 `!m` 查当前模型  ·  `!m 关键词` 切换模型  ·  `!m 关键词 default` 设为默认",
+        },
+        {
+          type: "mrkdwn",
+          text: infoParts.join("  ·  "),
+        },
+      ],
+    },
+  );
+
+  return {
+    type: "home",
+    blocks,
+  };
 }
 
 interface ActiveStream {
@@ -421,8 +651,13 @@ export class SlackAdapter implements ChannelAdapter {
       return;
     }
 
-    const eventId = parsed.data.event_id ?? parsed.data.event.ts ?? "";
+    const eventId = parsed.data.event_id ?? parsed.data.event.ts ?? parsed.data.event.event_ts ?? "";
     if (!eventId || this.#alreadySeen(eventId)) return;
+
+    if (parsed.data.event.type === "app_home_opened") {
+      await this.#handleAppHomeOpened(parsed.data.event);
+      return;
+    }
 
     const normalized = await normalizeEvent(parsed.data, {
       botUserId: this.#botUserId,
@@ -448,6 +683,38 @@ export class SlackAdapter implements ChannelAdapter {
       this.#rememberThread(message.chatId, message.threadId);
     }
     this.#ctx.onMessage(message);
+  }
+
+  async #handleAppHomeOpened(event: SlackEvent): Promise<void> {
+    if (event.tab !== "home") return;
+    if (event.bot_id || event.app_id) return;
+    const userId = asText(event.user);
+    if (!userId || userId === this.#botUserId || (this.#botId && userId === this.#botId)) {
+      return;
+    }
+    let summary: AdapterModelSummary;
+    if (this.#ctx.modelSummary) {
+      try {
+        summary = await this.#ctx.modelSummary();
+      } catch (error) {
+        this.#ctx.log("warn", `Slack App Home 获取模型信息失败：${asError(error).message}`);
+        summary = fallbackModelSummary(this.#ctx.config);
+      }
+    } else {
+      summary = fallbackModelSummary(this.#ctx.config);
+    }
+    try {
+      await this.#deps.rest("views.publish", {
+        user_id: userId,
+        view: buildHomeTabView(userId, this.#ctx.config.name, this.#teamId, summary),
+      });
+    } catch (error) {
+      const detail =
+        error instanceof SlackApiError
+          ? `${error.message}${error.providerCode === "not_enabled" ? "（请在 Slack App 后台 Features → App Home 开启 Home Tab）" : ""}`
+          : asError(error).message;
+      this.#ctx.log("warn", `Slack App Home 发布失败：${detail}`);
+    }
   }
 
   async #applyThreadParent(message: NormalizedMessage, parentTs: string): Promise<void> {

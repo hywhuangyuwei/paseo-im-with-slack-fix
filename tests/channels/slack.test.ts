@@ -1321,3 +1321,292 @@ test("状态文件：重启后 seen 事件去重仍生效", async () => {
     harness.cleanup();
   }
 });
+
+test("App Home：app_home_opened(tab=home) 调用 views.publish 展示默认与可用模型，不投递聊天消息，去重且过滤非 home/bot 事件", async () => {
+  const harness = makeHarness();
+  harness.ctx.modelSummary = async () => ({
+    defaultModel: "pi/self-google/gemini-4-hydrogen",
+    targetKind: "workspace",
+    providers: [
+      {
+        id: "pi",
+        label: "Pi",
+        models: [
+          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", outputPrice: 15.2 },
+          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", outputPrice: 7.5 },
+        ],
+      },
+      {
+        id: "antigravity",
+        label: "Antigravity",
+        models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }],
+      },
+    ],
+  });
+  const socket = new FakeSocket();
+  const { calls, rest } = fakeRest((call, index) => {
+    if (call.method === "views.publish") return { ok: true, view: call.body.view };
+    return defaultRestHandler()(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    // 打开 Home Tab → ACK + views.publish（模型概览），不触发 onMessage
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-1",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHome1",
+        event_time: 1700000100,
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000100.000100",
+        },
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "views.publish"));
+    assert.deepEqual(JSON.parse(socket.sent[0]), { envelope_id: "env-home-1" });
+    const publishCalls = calls.filter((c) => c.method === "views.publish");
+    assert.equal(publishCalls.length, 1);
+    assert.equal(publishCalls[0].body.user_id, "U0USER01");
+    const view = publishCalls[0].body.view as {
+      type: string;
+      blocks: { type: string; text?: { text?: string }; elements?: { text?: string }[] }[];
+    };
+    assert.equal(view.type, "home");
+    const serialized = JSON.stringify(view.blocks);
+    assert.ok(view.blocks.some((b) => b.type === "header" && b.text?.text?.includes("模型概览")));
+    assert.match(serialized, /默认模型（新会话）/);
+    assert.match(serialized, /pi\/self-google\/gemini-4-hydrogen/);
+    assert.match(serialized, /输出 \$7\.50\/M/);
+    assert.match(serialized, /\$15\.20\/M/);
+    assert.match(serialized, / \* 为当前默认/);
+    assert.match(serialized, /G4-Hydrogen-GOOGLE/);
+    assert.match(serialized, /G4-Argon-NV/);
+    assert.match(serialized, /Antigravity/);
+    assert.match(serialized, /Gemini 4 Hydrogen/);
+    assert.match(serialized, /<@U0USER01>/);
+    // 验证等宽表格中 OUTPUT 列（$15.20/M 与 $7.50/M）小数点与 /M 右对齐
+    const piSection = view.blocks.find((b) => b.type === "section" && b.text?.text?.includes("G4-Argon-NV"))!.text!.text!;
+    const argonLine = piSection.split("\n").find((l) => l.includes("G4-Argon-NV"))!;
+    const hydrogenLine = piSection.split("\n").find((l) => l.includes("G4-Hydrogen-GOOGLE"))!;
+    assert.equal(argonLine.indexOf("/M"), hydrogenLine.indexOf("/M"));
+    assert.equal(argonLine.indexOf("nv-infer/"), hydrogenLine.indexOf("self-google/"));
+    assert.equal(harness.emitted.length, 0);
+
+    // 同一 event_id 重复投递不重复发布
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-dup",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHome1",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000100.000100",
+        },
+      },
+    });
+    await drain();
+    assert.equal(calls.filter((c) => c.method === "views.publish").length, 1);
+
+    // tab=messages 与机器人自身事件均忽略
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-msg-tab",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHomeMsg",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "messages",
+          event_ts: "1700000101.000100",
+        },
+      },
+    });
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-bot",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHomeBot",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: BOT_USER_ID,
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000102.000100",
+        },
+      },
+    });
+    await drain();
+    assert.equal(calls.filter((c) => c.method === "views.publish").length, 1);
+    assert.equal(harness.errors.length, 0);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});
+
+test("App Home：modelSummary 异常时回退配置默认模型且单段不超过 Slack 3000 字符上限", async () => {
+  const harness = makeHarness();
+  harness.ctx.config = slackConfig({
+    target: {
+      kind: "workspace",
+      workspaceId: "ws-1",
+      profile: { provider: "pi/nv-infer/gcp/google/gemini-4-argon", systemPrompt: "" },
+    },
+  });
+  let failSummary = true;
+  harness.ctx.modelSummary = async () => {
+    if (failSummary) throw new Error("snapshot timeout");
+    return {
+      defaultModel: "pi/model-0",
+      targetKind: "workspace",
+      providers: [
+        {
+          id: "pi",
+          label: "Pi",
+          models: Array.from({ length: 60 }, (_, idx) => ({
+            id: `provider-group-${idx}/very-long-model-identifier-segment-${idx}`,
+            label: `Model Display ${idx}`,
+          })),
+        },
+      ],
+    };
+  };
+  const socket = new FakeSocket();
+  const { calls, rest } = fakeRest((call, index) => {
+    if (call.method === "views.publish") return { ok: true, view: call.body.view };
+    return defaultRestHandler()(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-fallback",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHomeFallback",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000150.000100",
+        },
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "views.publish"));
+    assert.ok(harness.logs.some((line) => line.includes("获取模型信息失败")));
+    const firstView = calls.find((c) => c.method === "views.publish")!.body.view as {
+      blocks: { type: string; text?: { text?: string } }[];
+    };
+    assert.match(JSON.stringify(firstView.blocks), /pi\/nv-infer\/gcp\/google\/gemini-4-argon/);
+
+    failSummary = false;
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-chunked",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHomeChunked",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000151.000100",
+        },
+      },
+    });
+    await waitFor(() => calls.filter((c) => c.method === "views.publish").length === 2);
+    const secondView = calls.filter((c) => c.method === "views.publish")[1]!.body.view as {
+      blocks: { type: string; text?: { text?: string } }[];
+    };
+    assert.ok(secondView.blocks.length <= 100);
+    for (const block of secondView.blocks) {
+      if (block.text?.text) assert.ok(block.text.text.length <= 3000);
+    }
+    assert.equal(harness.errors.length, 0);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});
+
+test("App Home：views.publish 失败仅记告警日志，不污染连接错误态", async () => {
+  const harness = makeHarness();
+  const socket = new FakeSocket();
+  const { rest } = fakeRest((call, index) => {
+    if (call.method === "views.publish") {
+      return new SlackApiError("Slack views.publish 调用失败（not_enabled）", {
+        providerCode: "not_enabled",
+      });
+    }
+    return defaultRestHandler()(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-home-err",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHomeErr",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_home_opened",
+          user: "U0USER01",
+          channel: "D0HOME01",
+          tab: "home",
+          event_ts: "1700000200.000100",
+        },
+      },
+    });
+    await waitFor(() => harness.logs.some((line) => line.includes("Slack App Home 发布失败")));
+    assert.ok(harness.logs.some((line) => line.includes("开启 Home Tab")));
+    assert.equal(harness.errors.length, 0);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});

@@ -12,6 +12,24 @@ import type {
 } from "../../shared/model.ts";
 import type { ImSettings } from "../../shared/settings.ts";
 
+export interface AdapterModelChoice {
+  id: string;
+  label: string;
+  outputPrice?: number;
+}
+
+export interface AdapterProviderModels {
+  id: string;
+  label: string;
+  models: AdapterModelChoice[];
+}
+
+export interface AdapterModelSummary {
+  defaultModel: string | null;
+  targetKind: "workspace" | "agent" | null;
+  providers: AdapterProviderModels[];
+}
+
 export interface AdapterContext<C extends Connection = Connection> {
   connectionId: string;
   config: C;
@@ -29,6 +47,8 @@ export interface AdapterContext<C extends Connection = Connection> {
   /** Persist server-derived identity fields (e.g. botUserId/username) back to
    * the connection config after a successful handshake. */
   updateConfig?: (fields: Partial<Connection>) => Promise<void>;
+  /** Fetch the current connection's default model and available provider models. */
+  modelSummary?: () => Promise<AdapterModelSummary>;
 }
 
 export interface ChannelAdapter {

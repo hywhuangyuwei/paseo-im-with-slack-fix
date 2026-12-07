@@ -125,3 +125,68 @@ test("agent directory: failed or cyclic pagination fails closed", async () => {
   await assert.rejects(listUnarchivedAgents(apiFor(async () => page([], "same"))), /repeated cursor/);
   await assert.rejects(listUnarchivedAgents(apiFor(async () => { throw new Error("offline"); })), /offline/);
 });
+
+test("manager: modelSummary reads latest registry target and provider snapshot", async (t) => {
+  const manager = new Manager();
+  const wsConfig = connectionSchema.parse({
+    ...config,
+    target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/initial-model", systemPrompt: "" } },
+  }) as Connection;
+  let current = wsConfig;
+  t.mock.method(manager.registry, "get", () => current);
+  t.mock.method(manager, "daemon", async () => ({
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "pi",
+            label: "Pi",
+            models: [
+              { id: "initial-model", label: "Initial", cost: { output: 2.5 } },
+              { id: "updated-model", label: "Updated", cost: { output: 7.5 } },
+            ],
+          },
+          { provider: "claude", label: "Claude", models: [] },
+        ],
+      }),
+    },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({
+          agent: { id, provider: "antigravity", archivedAt: null, runtimeInfo: { model: "gemini-4-hydrogen" } },
+        }),
+      }),
+    },
+  }) as unknown as PaseoApi);
+
+  const first = await manager.modelSummaryFor(wsConfig.id, wsConfig);
+  assert.equal(first.defaultModel, "pi/initial-model");
+  assert.equal(first.targetKind, "workspace");
+  assert.deepEqual(first.providers, [
+    {
+      id: "pi",
+      label: "Pi",
+      models: [
+        { id: "initial-model", label: "Initial", outputPrice: 2.5 },
+        { id: "updated-model", label: "Updated", outputPrice: 7.5 },
+      ],
+    },
+  ]);
+
+  // Simulate !m ... default updating registry after adapter start
+  current = {
+    ...wsConfig,
+    target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/updated-model", systemPrompt: "" } },
+  } as Connection;
+  const second = await manager.modelSummaryFor(wsConfig.id, wsConfig);
+  assert.equal(second.defaultModel, "pi/updated-model");
+
+  // Agent target reads linked agent model
+  current = {
+    ...wsConfig,
+    target: { kind: "agent", agentId: "agent-1", sharedHistory: false },
+  } as Connection;
+  const third = await manager.modelSummaryFor(wsConfig.id, wsConfig);
+  assert.equal(third.defaultModel, "antigravity/gemini-4-hydrogen");
+  assert.equal(third.targetKind, "agent");
+});

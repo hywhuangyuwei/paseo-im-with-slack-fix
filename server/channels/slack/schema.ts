@@ -23,6 +23,8 @@ export const slackEventSchema = z.looseObject({
   subtype: z.string().optional(),
   text: z.string().optional(),
   ts: z.string().optional(),
+  event_ts: z.string().optional(),
+  tab: z.string().optional(),
   thread_ts: z.string().optional(),
   parent_user_id: z.string().optional(),
   files: z.array(slackFileSchema).optional(),

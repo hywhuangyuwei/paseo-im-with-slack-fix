@@ -13,14 +13,15 @@ import { Bridge } from "./bridge.ts";
 import { connectLocalDaemon, type DaemonConnection } from "./daemon.ts";
 import { DeferredRegistry } from "./deferred.ts";
 import { sleep } from "./files.ts";
-import type { AdapterContext, ChannelAdapter, ChannelDefinition, PairingSession } from "./channels/types.ts";
+import type { AdapterContext, AdapterModelSummary, ChannelAdapter, ChannelDefinition, PairingSession } from "./channels/types.ts";
+import { refreshLinkedAgent } from "./agents.ts";
 import { AgentQueue } from "./queue.ts";
 import { Registry } from "./registry.ts";
 import { SecretStore } from "./secret-store.ts";
 import { migrateBindingTargets, Router } from "./routing.ts";
 import { StateStore } from "./state-store.ts";
 import { CHANNEL_DEFINITIONS } from "./channels/registry.ts";
-import { mapProviderChoices } from "./choices.ts";
+import { mapProviderChoices, readPiOutputPrices } from "./choices.ts";
 import { listUnarchivedAgents } from "./agent-directory.ts";
 import { connectionRoot, dataRoot } from "./paths.ts";
 
@@ -463,6 +464,7 @@ export class Manager {
       updateConfig: async (fields) => {
         await this.registry.mutate(connection.id, (entry) => ({ ...entry, ...fields }) as Connection);
       },
+      modelSummary: () => this.modelSummaryFor(connection.id, connection),
     };
     adapter = definition.create(context);
     const entry: ActiveConnection = { adapter, bridge, state, followups, startTask: Promise.resolve() };
@@ -601,6 +603,43 @@ export class Manager {
         connections: views[channel] ?? [],
       })),
     };
+  }
+
+  async modelSummaryFor(connectionId: string, fallback: Connection): Promise<AdapterModelSummary> {
+    const current = this.registry.get(connectionId) ?? fallback;
+    const api = await this.daemon();
+    const [snapshot, piOutputPrices] = await Promise.all([
+      api.providers.snapshot().catch(() => null),
+      readPiOutputPrices().catch(() => new Map<string, number>()),
+    ]);
+    const providerEntries = (snapshot as { entries?: unknown[] } | null)?.entries ?? [];
+    const providers = mapProviderChoices(providerEntries).map((provider) => ({
+      id: provider.id,
+      label: provider.label,
+      models: provider.models.map((model) => {
+        const outputPrice =
+          model.outputPrice ?? (provider.id === "pi" ? piOutputPrices.get(model.id) : undefined);
+        return {
+          id: model.id,
+          label: model.label,
+          ...(outputPrice !== undefined ? { outputPrice } : {}),
+        };
+      }),
+    }));
+    let defaultModel: string | null = null;
+    let targetKind: AdapterModelSummary["targetKind"] = null;
+    if (current.target?.kind === "workspace") {
+      targetKind = "workspace";
+      defaultModel = current.target.profile.provider;
+    } else if (current.target?.kind === "agent") {
+      targetKind = "agent";
+      const agentSnap = await refreshLinkedAgent(api.agents.ref(current.target.agentId)).catch(() => null);
+      if (agentSnap && !agentSnap.agent.archivedAt) {
+        const model = agentSnap.agent.runtimeInfo?.model;
+        defaultModel = model ? `${agentSnap.agent.provider}/${model}` : agentSnap.agent.provider;
+      }
+    }
+    return { defaultModel, targetKind, providers };
   }
 
   async choices(): Promise<{
