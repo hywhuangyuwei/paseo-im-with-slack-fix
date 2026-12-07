@@ -225,6 +225,8 @@ export class Manager {
       void this.activate(saved).catch(() => {});
     } else if (!saved.enabled && entry) {
       await this.deactivate(saved.id);
+    } else if (saved.enabled && entry && input.target !== undefined) {
+      void entry.adapter.refreshDashboard?.().catch(() => {});
     }
     return { connection: saved };
   }
@@ -421,6 +423,7 @@ export class Manager {
         },
         setDefaultPiModel: async (revision, senderId, modelId) => {
           await this.registry.setDefaultPiModel(connection.id, revision, senderId, modelId);
+          void this.active.get(connection.id)?.adapter.refreshDashboard?.().catch(() => {});
         },
         settings: () => this.settings(),
         deferred: { track: (id) => this.deferred.track(id), resolve: (id) => this.deferred.resolve(id) },
@@ -462,9 +465,20 @@ export class Manager {
         console.error(`[paseo-im ${connection.channel}/${connection.name}] ${error.message}`);
       },
       updateConfig: async (fields) => {
-        await this.registry.mutate(connection.id, (entry) => ({ ...entry, ...fields }) as Connection);
+        await this.registry.mutate(connection.id, (entry) => {
+          const next = { ...entry, ...fields } as Record<string, unknown>;
+          for (const [key, value] of Object.entries(next)) {
+            if (value === undefined) delete next[key];
+          }
+          return connectionSchema.parse(next) as Connection;
+        });
       },
+      configSnapshot: () => this.registry.get(connection.id) ?? connection,
       modelSummary: () => this.modelSummaryFor(connection.id, connection),
+      setDefaultPiModel: async (senderId, modelId) => {
+        const current = this.registry.get(connection.id) ?? connection;
+        await this.registry.setDefaultPiModel(connection.id, current.revision, senderId, modelId);
+      },
     };
     adapter = definition.create(context);
     const entry: ActiveConnection = { adapter, bridge, state, followups, startTask: Promise.resolve() };

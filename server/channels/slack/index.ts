@@ -4,8 +4,8 @@
  * - 启动：校验 xoxb-/xapp- 凭据 → auth.test 身份核对（team_id/user_id）→
  *   apps.connections.open 获取 wss 地址 → 裸 ws 连接等待 hello；瞬时错误走
  *   ctx.onError + [1,3,5,10,30]s 退避重连，直到 ctx.signal abort。
- * - envelope：type=events_api 处理 payload（event_callback），interactive/
- *   slash_commands 仅 ACK，disconnect → close(4000) 触发重连。
+ * - envelope：type=events_api 处理 payload（event_callback），interactive
+ *   处理 Dashboard 按钮/模型选择并 ACK，slash_commands 仅 ACK，disconnect → close(4000) 触发重连。
  * - 发送：chat.postMessage（mrkdwn 渲染、fence-aware 分块 11000、markdown
  *   被拒时回退纯文本）；进度 chat.startStream/appendStream/stopStream，
  *   不可用时回退占位消息 + chat.update；上传走三步 API。 */
@@ -43,10 +43,11 @@ import {
   type SlackSocketLike,
 } from "./api.ts";
 import { splitMrkdwnChunks, toMrkdwn, toPlain } from "./markdown.ts";
-import { decodeSlackText, normalizeEvent } from "./normalize.ts";
+import { decodeSlackText, hasBotMention, normalizeEvent } from "./normalize.ts";
 import {
   slackEventPayloadSchema,
   slackHistorySchema,
+  slackInteractivePayloadSchema,
   slackSocketEnvelopeSchema,
   type SlackEvent,
   type SlackRestResponse,
@@ -86,6 +87,9 @@ const STREAM_UNAVAILABLE_CODES = [
 ];
 /** markdown 渲染被 Slack 拒绝的 provider code → 重发纯文本。 */
 const MARKDOWN_REJECTION_CODES = ["invalid_blocks", "invalid_blocks_format", "invalid_markdown"];
+const DASHBOARD_ACTION_REFRESH = "paseo_dashboard_refresh";
+const DASHBOARD_ACTION_SET_DEFAULT = "paseo_dashboard_set_default_model";
+const DASHBOARD_REPOST_CODES = ["message_not_found", "cant_update_message", "edit_window_closed"];
 
 const SLACK_CAPABILITIES: ChannelCapabilities = {
   progress: "edit",
@@ -169,6 +173,77 @@ function formatOutputPrice(price?: number): string {
 
 const MAX_HOME_SECTION_CHARS = 2_600;
 const MAX_HOME_BLOCKS = 96;
+const MAX_MESSAGE_BLOCKS = 45;
+
+type DashboardCommand = "bind" | "unbind" | "refresh";
+
+function parseDashboardCommand(rawText: string): DashboardCommand | null {
+  const stripped = rawText.replace(/<@[A-Z0-9]+(?:\|[^>]*)?>/gi, " ").trim();
+  if (/^!refresh$/i.test(stripped)) return "refresh";
+  const match = /^!dashboard(?:\s+([a-z]+))?$/i.exec(stripped);
+  if (!match) return null;
+  const sub = (match[1] ?? "bind").toLowerCase();
+  if (sub === "bind" || sub === "on") return "bind";
+  if (sub === "unbind" || sub === "off") return "unbind";
+  if (sub === "refresh") return "refresh";
+  return null;
+}
+
+function formatTimeHms(timestampMs: number): string {
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatDefaultSummary(summary: AdapterModelSummary): { heading: string; body: string } {
+  const heading =
+    summary.targetKind === "agent"
+      ? "*默认模型（当前绑定会话）*"
+      : summary.targetKind === "workspace"
+        ? "*默认模型（新会话）*"
+        : "*默认模型*";
+  const defaultMeta = findDefaultModelMeta(summary);
+  let body = "_尚未配置消息去向，请在 Paseo → IM 中选择工作区或会话。_";
+  if (summary.defaultModel) {
+    const tokens = [defaultMeta.label ? `⭐ *${escapeBoldText(defaultMeta.label)}*` : "⭐"];
+    if (defaultMeta.outputPrice !== undefined) {
+      tokens.push(`\`输出 ${formatOutputPrice(defaultMeta.outputPrice)}\``);
+    }
+    tokens.push(`\`${escapeInlineCode(summary.defaultModel)}\``);
+    body = tokens.join("   ");
+  }
+  return { heading, body };
+}
+
+function pushModelOverviewBlocks(
+  blocks: Record<string, unknown>[],
+  summary: AdapterModelSummary,
+  maxBlocks: number,
+): void {
+  let truncated = false;
+  if (!summary.providers.length) {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: "*可用模型*\n_暂无可用模型_",
+      },
+    });
+  } else {
+    for (const provider of summary.providers) {
+      if (!pushProviderTableSections(blocks, provider, summary.defaultModel, maxBlocks)) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  if (truncated) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: "_模型较多，已截断部分展示。_" }],
+    });
+  }
+}
 
 function fallbackModelSummary(config: SlackConnection): AdapterModelSummary {
   if (config.target?.kind === "workspace") {
@@ -206,6 +281,7 @@ function pushProviderTableSections(
   blocks: Record<string, unknown>[],
   provider: AdapterModelSummary["providers"][number],
   defaultModel: string | null,
+  maxBlocks = MAX_HOME_BLOCKS,
 ): boolean {
   const rows = provider.models.map((model) => {
     const spec = `${provider.id}/${model.id}`;
@@ -234,7 +310,7 @@ function pushProviderTableSections(
   let firstChunk = true;
   const flushChunk = (): boolean => {
     if (!chunkLines.length) return true;
-    if (blocks.length >= MAX_HOME_BLOCKS) return false;
+    if (blocks.length >= maxBlocks) return false;
     const prefix = firstChunk ? `${titleLine}\n` : `${titleLine}（续）\n`;
     const body = `${prefix}\`\`\`\n${[...tableHeader, ...chunkLines].join("\n")}\n\`\`\``;
     blocks.push({ type: "section", text: { type: "mrkdwn", text: body } });
@@ -267,22 +343,7 @@ function buildHomeTabView(
   }
   infoParts.push("输出价格单位：USD / 1M tokens");
 
-  const defaultHeading =
-    summary.targetKind === "agent"
-      ? "*默认模型（当前绑定会话）*"
-      : summary.targetKind === "workspace"
-        ? "*默认模型（新会话）*"
-        : "*默认模型*";
-  const defaultMeta = findDefaultModelMeta(summary);
-  let defaultBody = "_尚未配置消息去向，请在 Paseo → IM 中选择工作区或会话。_";
-  if (summary.defaultModel) {
-    const tokens = [defaultMeta.label ? `⭐ *${escapeBoldText(defaultMeta.label)}*` : "⭐"];
-    if (defaultMeta.outputPrice !== undefined) {
-      tokens.push(`\`输出 ${formatOutputPrice(defaultMeta.outputPrice)}\``);
-    }
-    tokens.push(`\`${escapeInlineCode(summary.defaultModel)}\``);
-    defaultBody = tokens.join("   ");
-  }
+  const { heading: defaultHeading, body: defaultBody } = formatDefaultSummary(summary);
 
   const blocks: Record<string, unknown>[] = [
     {
@@ -303,29 +364,7 @@ function buildHomeTabView(
     { type: "divider" },
   ];
 
-  let truncated = false;
-  if (!summary.providers.length) {
-    blocks.push({
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: "*可用模型*\n_暂无可用模型_",
-      },
-    });
-  } else {
-    for (const provider of summary.providers) {
-      if (!pushProviderTableSections(blocks, provider, summary.defaultModel)) {
-        truncated = true;
-        break;
-      }
-    }
-  }
-  if (truncated) {
-    blocks.push({
-      type: "context",
-      elements: [{ type: "mrkdwn", text: "_模型较多，已截断部分展示。_" }],
-    });
-  }
+  pushModelOverviewBlocks(blocks, summary, MAX_HOME_BLOCKS);
 
   blocks.push(
     { type: "divider" },
@@ -350,6 +389,91 @@ function buildHomeTabView(
   };
 }
 
+function buildDashboardPiSelect(
+  summary: AdapterModelSummary,
+): Record<string, unknown> | null {
+  if (summary.targetKind !== "workspace" || !summary.defaultModel?.startsWith("pi/")) {
+    return null;
+  }
+  const piProvider = summary.providers.find((provider) => provider.id === "pi");
+  if (!piProvider) return null;
+  const options = piProvider.models
+    .filter((model) => model.id.length > 0 && model.id.length <= 75)
+    .slice(0, 100)
+    .map((model) => {
+      const priceSuffix =
+        model.outputPrice !== undefined ? ` (${formatOutputPrice(model.outputPrice)})` : "";
+      const label = `${model.label || model.id}${priceSuffix}`.slice(0, 75);
+      return {
+        text: { type: "plain_text", text: label, emoji: false },
+        value: model.id,
+      };
+    });
+  if (!options.length) return null;
+  const currentId = summary.defaultModel.slice("pi/".length);
+  const initialOption = options.find((option) => option.value === currentId);
+  return {
+    type: "static_select",
+    action_id: DASHBOARD_ACTION_SET_DEFAULT,
+    placeholder: { type: "plain_text", text: "切换默认模型..." },
+    options,
+    ...(initialOption ? { initial_option: initialOption } : {}),
+  };
+}
+
+function buildDashboardMessagePayload(
+  connectionName: string,
+  teamId: string,
+  summary: AdapterModelSummary,
+  updatedAtMs: number,
+  canSwitchDefault: boolean,
+): { text: string; blocks: Record<string, unknown>[] } {
+  const safeName = escapeBoldText(connectionName.trim() || "Slack");
+  const { heading, body } = formatDefaultSummary(summary);
+  const statusLine = `🟢 *${safeName}*   \`在线\`   ·   更新于 \`${formatTimeHms(updatedAtMs)}\`${
+    teamId && teamId !== "__pending__" ? `   ·   工作区 \`${escapeInlineCode(teamId)}\`` : ""
+  }`;
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `${statusLine}\n${heading}：${body}`,
+      },
+    },
+  ];
+
+  pushModelOverviewBlocks(blocks, summary, MAX_MESSAGE_BLOCKS);
+
+  const actionElements: Record<string, unknown>[] = [
+    {
+      type: "button",
+      action_id: DASHBOARD_ACTION_REFRESH,
+      text: { type: "plain_text", text: "🔄 刷新", emoji: true },
+      value: "refresh",
+    },
+  ];
+  const select = canSwitchDefault ? buildDashboardPiSelect(summary) : null;
+  if (select) actionElements.push(select);
+
+  blocks.push(
+    { type: "actions", elements: actionElements },
+    {
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: "💡 `!refresh` 广播刷新全部卡片  ·  输出价格单位：USD / 1M tokens",
+        },
+      ],
+    },
+    { type: "divider" },
+  );
+
+  const fallbackText = `${connectionName.trim() || "Slack"} · ${summary.defaultModel ?? "未配置默认模型"}`;
+  return { text: fallbackText, blocks };
+}
+
 interface ActiveStream {
   channel: string;
   threadId?: string;
@@ -371,6 +495,7 @@ export class SlackAdapter implements ChannelAdapter {
   readonly #abort = new AbortController();
   readonly #signal: AbortSignal;
   readonly #stateChain = new WriteChain();
+  readonly #dashboardChain = new WriteChain();
   #state: SlackState = { seenEventIds: [], ownMessageTs: [], activeThreads: [] };
   #generation = 0;
   #stopped = false;
@@ -382,6 +507,7 @@ export class SlackAdapter implements ChannelAdapter {
   #teamId = "";
   #botUserId = "";
   #botId = "";
+  #dashboardChannelId: string | undefined;
   #streams = new Map<string, ActiveStream>();
 
   constructor(ctx: AdapterContext<SlackConnection>, deps: SlackDeps) {
@@ -390,6 +516,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.#signal = AbortSignal.any([ctx.signal, this.#abort.signal]);
     this.#teamId = ctx.config.teamId;
     this.#botUserId = ctx.config.botUserId;
+    this.#dashboardChannelId = ctx.config.dashboardChannelId;
   }
 
   async start(): Promise<void> {
@@ -540,6 +667,7 @@ export class SlackAdapter implements ChannelAdapter {
 
         attempt = 0;
         this.#ready.resolve();
+        void this.refreshDashboard().catch(() => {});
         await Promise.race([closed.promise, this.#stoppedGate.promise]);
         if (this.#isStopped()) return;
         throw new Error("Slack Socket Mode 连接已断开，正在按退避重连");
@@ -618,6 +746,10 @@ export class SlackAdapter implements ChannelAdapter {
         void this.#handleEnvelope(envelope.payload).catch((error: unknown) => {
           this.#ctx.onError(asError(error));
         });
+      } else if (envelope.type === "interactive") {
+        void this.#handleInteractive(envelope.payload).catch((error: unknown) => {
+          this.#ctx.log("warn", `Slack interactive 处理失败：${asError(error).message}`);
+        });
       }
     });
 
@@ -659,6 +791,54 @@ export class SlackAdapter implements ChannelAdapter {
       return;
     }
 
+    const event = parsed.data.event;
+    const channel = event.channel;
+    const userId = asText(event.user);
+    if (channel && event.ts) {
+      const messageKey = `msg:${channel}:${event.ts}`;
+      if (eventId !== event.ts && this.#alreadySeen(messageKey)) return;
+    }
+
+    const isDirect =
+      event.type === "message" &&
+      (event.channel_type === "im" ||
+        (event.channel_type === undefined && Boolean(channel?.startsWith("D"))));
+    const isBotSender =
+      Boolean(event.bot_id || event.app_id) ||
+      !userId ||
+      userId === this.#botUserId ||
+      (Boolean(this.#botId) && userId === this.#botId);
+    const activeDashboardChannel = this.#getDashboardChannelId();
+    const inDashboardChannel = Boolean(activeDashboardChannel && channel === activeDashboardChannel);
+
+    if (!isBotSender && channel && (event.subtype === undefined || event.subtype === "file_share")) {
+      const rawText = decodeSlackText(event.text ?? "");
+      const mentioned =
+        event.type === "app_mention" ||
+        (event.type === "message" && !isDirect && hasBotMention(rawText, this.#botUserId, this.#botId));
+      const command = parseDashboardCommand(rawText);
+
+      if ((command === "bind" || command === "unbind") && !isDirect && mentioned) {
+        await this.#handleDashboardBindCommand(command, channel, userId);
+        return;
+      }
+
+      if (inDashboardChannel) {
+        if (command === "refresh") {
+          await this.#handleDashboardRefreshCommand(channel, userId);
+        } else if (mentioned) {
+          await this.#postEphemeralQuiet(
+            channel,
+            userId,
+            "此频道已绑定为 Dashboard 专用频道（支持 `!refresh` 刷新面板或 `@机器人 !dashboard unbind` 解绑），日常对话请前往私聊（Messages）。",
+          );
+        }
+        return;
+      }
+    } else if (inDashboardChannel) {
+      return;
+    }
+
     const normalized = await normalizeEvent(parsed.data, {
       botUserId: this.#botUserId,
       ...(this.#botId ? { botId: this.#botId } : {}),
@@ -669,9 +849,6 @@ export class SlackAdapter implements ChannelAdapter {
     if (!normalized) return;
 
     const message = normalized.message;
-    // Slack 对频道内含 @bot 的消息可能同时推送 app_mention 与 message 两个不同 event_id 的事件，按消息坐标二次去重
-    const messageKey = `msg:${message.chatId}:${message.messageId}`;
-    if (eventId !== message.messageId && this.#alreadySeen(messageKey)) return;
 
     if (normalized.threadParentTs) {
       await this.#applyThreadParent(message, normalized.threadParentTs);
@@ -693,20 +870,16 @@ export class SlackAdapter implements ChannelAdapter {
       return;
     }
     let summary: AdapterModelSummary;
-    if (this.#ctx.modelSummary) {
-      try {
-        summary = await this.#ctx.modelSummary();
-      } catch (error) {
-        this.#ctx.log("warn", `Slack App Home 获取模型信息失败：${asError(error).message}`);
-        summary = fallbackModelSummary(this.#ctx.config);
-      }
-    } else {
-      summary = fallbackModelSummary(this.#ctx.config);
+    try {
+      summary = await this.#loadModelSummary();
+    } catch (error) {
+      this.#ctx.log("warn", `Slack App Home 获取模型信息失败：${asError(error).message}`);
+      summary = fallbackModelSummary(this.#latestConfig());
     }
     try {
       await this.#deps.rest("views.publish", {
         user_id: userId,
-        view: buildHomeTabView(userId, this.#ctx.config.name, this.#teamId, summary),
+        view: buildHomeTabView(userId, this.#latestConfig().name, this.#teamId, summary),
       });
     } catch (error) {
       const detail =
@@ -714,6 +887,244 @@ export class SlackAdapter implements ChannelAdapter {
           ? `${error.message}${error.providerCode === "not_enabled" ? "（请在 Slack App 后台 Features → App Home 开启 Home Tab）" : ""}`
           : asError(error).message;
       this.#ctx.log("warn", `Slack App Home 发布失败：${detail}`);
+    }
+  }
+
+  async refreshDashboard(): Promise<void> {
+    const channelId = this.#getDashboardChannelId();
+    if (!channelId || this.#isStopped()) return;
+    await this.#publishDashboardCard(channelId);
+  }
+
+  #latestConfig(): SlackConnection {
+    return (this.#ctx.configSnapshot?.() ?? this.#ctx.config) as SlackConnection;
+  }
+
+  #getDashboardChannelId(): string | undefined {
+    return this.#ctx.configSnapshot
+      ? this.#latestConfig().dashboardChannelId
+      : this.#dashboardChannelId;
+  }
+
+  #isOperator(userId: string): boolean {
+    return this.#latestConfig().policy.operators.includes(userId);
+  }
+
+  #isDashboardViewerAuthorized(userId: string): boolean {
+    const policy = this.#latestConfig().policy;
+    if (policy.groupUsers === "operators") return policy.operators.includes(userId);
+    return true;
+  }
+
+  async #loadModelSummary(): Promise<AdapterModelSummary> {
+    if (this.#ctx.modelSummary) {
+      return await this.#ctx.modelSummary();
+    }
+    return fallbackModelSummary(this.#latestConfig());
+  }
+
+  async #handleDashboardBindCommand(
+    command: "bind" | "unbind",
+    channelId: string,
+    userId: string,
+  ): Promise<void> {
+    if (!this.#isOperator(userId)) {
+      await this.#postEphemeralQuiet(
+        channelId,
+        userId,
+        "只有本 IM 连接的操作员（operator）可以绑定或解绑 Dashboard 频道。请在 Paseo → IM 的访问策略中添加你的用户 ID。",
+      );
+      return;
+    }
+    if (command === "bind") {
+      this.#dashboardChannelId = channelId;
+      try {
+        await this.#ctx.updateConfig?.({ dashboardChannelId: channelId });
+      } catch (error) {
+        this.#ctx.log("warn", `Slack Dashboard 绑定配置保存失败：${asError(error).message}`);
+      }
+      if (this.#state.dashboardChannelId !== channelId) {
+        this.#state.dashboardChannelId = channelId;
+        this.#state.dashboardMessageTs = undefined;
+        this.#persistState();
+      }
+      await this.#publishDashboardCard(channelId);
+      await this.#postEphemeralQuiet(
+        channelId,
+        userId,
+        `✅ 已将当前频道绑定为「${this.#latestConfig().name}」的 Dashboard 频道（发送 \`!refresh\` 可刷新全部卡片）。`,
+      );
+      return;
+    }
+
+    const current = this.#getDashboardChannelId();
+    if (!current || current !== channelId) {
+      await this.#postEphemeralQuiet(
+        channelId,
+        userId,
+        `当前频道未绑定「${this.#latestConfig().name}」的 Dashboard。`,
+      );
+      return;
+    }
+    this.#dashboardChannelId = undefined;
+    try {
+      await this.#ctx.updateConfig?.({ dashboardChannelId: undefined });
+    } catch (error) {
+      this.#ctx.log("warn", `Slack Dashboard 解绑配置保存失败：${asError(error).message}`);
+    }
+    this.#state.dashboardChannelId = undefined;
+    this.#state.dashboardMessageTs = undefined;
+    this.#persistState();
+    await this.#postEphemeralQuiet(
+      channelId,
+      userId,
+      `✅ 已解除当前频道与「${this.#latestConfig().name}」的 Dashboard 绑定。`,
+    );
+  }
+
+  async #handleDashboardRefreshCommand(channelId: string, userId: string): Promise<void> {
+    if (!this.#isDashboardViewerAuthorized(userId)) return;
+    await this.#publishDashboardCard(channelId);
+  }
+
+  async #handleInteractive(payload: unknown): Promise<void> {
+    const parsed = slackInteractivePayloadSchema.safeParse(payload);
+    if (!parsed.success || parsed.data.type !== "block_actions") return;
+    const userId = asText(parsed.data.user?.id);
+    const channelId = asText(parsed.data.channel?.id ?? parsed.data.container?.channel_id);
+    const messageTs = asText(parsed.data.message?.ts ?? parsed.data.container?.message_ts);
+    const actions = parsed.data.actions ?? [];
+    if (!userId || !channelId || !actions.length) return;
+
+    for (const action of actions) {
+      if (action.action_id === DASHBOARD_ACTION_REFRESH) {
+        if (!this.#isDashboardViewerAuthorized(userId)) {
+          await this.#postEphemeralQuiet(
+            channelId,
+            userId,
+            "当前账号未被授权刷新此 Dashboard 卡片，请联系操作员在 Paseo → IM 访问策略中授权。",
+          );
+          return;
+        }
+        await this.#publishDashboardCard(channelId, messageTs);
+        return;
+      }
+
+      if (action.action_id === DASHBOARD_ACTION_SET_DEFAULT) {
+        const modelId = asText(action.selected_option?.value);
+        if (!modelId) return;
+        if (!this.#ctx.setDefaultPiModel) {
+          await this.#postEphemeralQuiet(channelId, userId, "当前桥接不支持从 Dashboard 修改默认模型。");
+          return;
+        }
+        try {
+          await this.#ctx.setDefaultPiModel(userId, modelId);
+        } catch (error) {
+          const message =
+            error instanceof UserFacingError
+              ? error.message
+              : `默认模型修改失败：${asError(error).message}`;
+          await this.#postEphemeralQuiet(channelId, userId, message);
+          return;
+        }
+        await this.#publishDashboardCard(channelId, messageTs);
+        await this.#postEphemeralQuiet(
+          channelId,
+          userId,
+          `✅ 「${this.#latestConfig().name}」新会话默认模型已设为：\`pi/${modelId}\``,
+        );
+        return;
+      }
+    }
+  }
+
+  async #publishDashboardCard(channelId: string, preferredTs?: string): Promise<void> {
+    await this.#dashboardChain.run(async () => {
+      if (this.#isStopped()) return;
+      const config = this.#latestConfig();
+      let summary: AdapterModelSummary;
+      try {
+        summary = await this.#loadModelSummary();
+      } catch (error) {
+        this.#ctx.log("warn", `Slack Dashboard 获取模型信息失败：${asError(error).message}`);
+        summary = fallbackModelSummary(config);
+      }
+      const { text, blocks } = buildDashboardMessagePayload(
+        config.name,
+        this.#teamId,
+        summary,
+        Date.now(),
+        Boolean(this.#ctx.setDefaultPiModel),
+      );
+
+      let targetTs =
+        this.#state.dashboardChannelId === channelId
+          ? (this.#state.dashboardMessageTs ?? preferredTs)
+          : preferredTs;
+      if (targetTs) {
+        try {
+          await this.#deps.rest("chat.update", {
+            channel: channelId,
+            ts: targetTs,
+            text,
+            blocks,
+          });
+          if (
+            this.#state.dashboardChannelId !== channelId ||
+            this.#state.dashboardMessageTs !== targetTs
+          ) {
+            this.#state.dashboardChannelId = channelId;
+            this.#state.dashboardMessageTs = targetTs;
+            this.#persistState();
+          }
+          this.#rememberOwn(targetTs);
+          return;
+        } catch (error) {
+          if (error instanceof SlackApiError && error.providerCode === "message_not_modified") {
+            return;
+          }
+          if (
+            error instanceof SlackApiError &&
+            DASHBOARD_REPOST_CODES.includes(error.providerCode)
+          ) {
+            targetTs = undefined;
+          } else {
+            this.#ctx.log("warn", `Slack Dashboard 更新卡片失败：${asError(error).message}`);
+            return;
+          }
+        }
+      }
+
+      try {
+        const posted = await this.#deps.rest("chat.postMessage", {
+          channel: channelId,
+          text,
+          blocks,
+          unfurl_links: false,
+          unfurl_media: false,
+        });
+        const postedTs = asText(posted.ts);
+        if (postedTs) {
+          this.#state.dashboardChannelId = channelId;
+          this.#state.dashboardMessageTs = postedTs;
+          this.#rememberOwn(postedTs);
+          this.#persistState();
+        }
+      } catch (error) {
+        this.#ctx.log("warn", `Slack Dashboard 发送卡片失败：${asError(error).message}`);
+      }
+    });
+  }
+
+  async #postEphemeralQuiet(channelId: string, userId: string, text: string): Promise<void> {
+    try {
+      await this.#deps.rest("chat.postEphemeral", {
+        channel: channelId,
+        user: userId,
+        text,
+      });
+    } catch (error) {
+      this.#ctx.log("warn", `Slack 临时提示发送失败：${asError(error).message}`);
     }
   }
 

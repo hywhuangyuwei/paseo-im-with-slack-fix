@@ -190,3 +190,73 @@ test("manager: modelSummary reads latest registry target and provider snapshot",
   assert.equal(third.defaultModel, "antigravity/gemini-4-hydrogen");
   assert.equal(third.targetKind, "agent");
 });
+
+test("manager: wires configSnapshot, setDefaultPiModel, and refreshDashboard on target save", async (t) => {
+  const manager = new Manager();
+  const contexts: AdapterContext[] = [];
+  let refreshCount = 0;
+  let stored = connectionSchema.parse({
+    ...config,
+    policy: { ...emptyPolicy(), operators: ["U_OP"] },
+    target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/initial", systemPrompt: "" } },
+  }) as Connection;
+
+  t.mock.method(manager.registry, "list", () => [stored]);
+  t.mock.method(manager.registry, "get", (id: string) => (id === stored.id ? stored : undefined));
+  t.mock.method(manager.registry, "mutate", async (_id: string, fn: (c: Connection) => Connection) => {
+    stored = fn(stored);
+    return stored;
+  });
+  t.mock.method(manager.registry, "setDefaultPiModel", async (_id: string, _rev: number, _sender: string, modelId: string) => {
+    if (stored.target?.kind === "workspace") {
+      stored = { ...stored, revision: stored.revision + 1, target: { ...stored.target, profile: { ...stored.target.profile, provider: `pi/${modelId}` } } } as Connection;
+    }
+    return stored;
+  });
+  t.mock.method(manager.registry, "replace", async (next: Connection) => {
+    stored = { ...next, revision: next.revision + 1 };
+    return stored;
+  });
+  t.mock.method(manager.secrets, "read", async () => ({}));
+  t.mock.method(StateStore.prototype, "load", async () => {});
+  t.mock.method(StateStore.prototype, "mutate", async () => {});
+  t.mock.method(manager, "daemon", async () => apiFor(async () => page([])));
+  t.mock.method(CHANNEL_DEFINITIONS.slack, "create", (ctx: AdapterContext): ChannelAdapter => {
+    contexts.push(ctx);
+    return {
+      channel: "slack",
+      capabilities: { progress: "none", markdown: "plain", uploadImage: false, uploadFile: false, reactions: false, typing: false, maxChunkChars: 4000, threads: true },
+      async start() {},
+      async stop() {},
+      async sendText() { return {}; },
+      async refreshDashboard() { refreshCount += 1; },
+    };
+  });
+
+  const internal = manager as unknown as {
+    activate(c: Connection): Promise<void>;
+    active: Map<string, { startTask: Promise<void> }>;
+  };
+  try {
+    await internal.activate(stored);
+    await internal.active.get(stored.id)!.startTask;
+
+    const ctx = contexts[0]!;
+    await ctx.updateConfig!({ dashboardChannelId: "C0DASH" });
+    assert.equal((ctx.configSnapshot!() as { dashboardChannelId?: string }).dashboardChannelId, "C0DASH");
+    await ctx.updateConfig!({ dashboardChannelId: undefined });
+    assert.equal((ctx.configSnapshot!() as { dashboardChannelId?: string }).dashboardChannelId, undefined);
+
+    await ctx.setDefaultPiModel!("U_OP", "next-model");
+    assert.equal(stored.target?.kind === "workspace" ? stored.target.profile.provider : null, "pi/next-model");
+
+    await manager.save({
+      id: stored.id,
+      revision: stored.revision,
+      target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/saved-model", systemPrompt: "" } },
+    });
+    assert.equal(refreshCount, 1);
+  } finally {
+    await manager.stop();
+  }
+});

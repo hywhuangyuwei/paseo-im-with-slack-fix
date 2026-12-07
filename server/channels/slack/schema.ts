@@ -70,3 +70,30 @@ export type SlackHistory = z.output<typeof slackHistorySchema>;
  * has rejected !ok payloads. */
 export const slackRestResponseSchema = z.looseObject({ ok: z.literal(true) });
 export type SlackRestResponse = z.output<typeof slackRestResponseSchema>;
+
+export const slackInteractiveActionSchema = z.looseObject({
+  action_id: z.string().optional(),
+  type: z.string().optional(),
+  value: z.string().optional(),
+  selected_option: z
+    .looseObject({
+      value: z.string().optional(),
+    })
+    .optional(),
+});
+export type SlackInteractiveAction = z.output<typeof slackInteractiveActionSchema>;
+
+export const slackInteractivePayloadSchema = z.looseObject({
+  type: z.string().optional(),
+  user: z.looseObject({ id: z.string().optional() }).optional(),
+  channel: z.looseObject({ id: z.string().optional() }).optional(),
+  container: z
+    .looseObject({
+      channel_id: z.string().optional(),
+      message_ts: z.string().optional(),
+    })
+    .optional(),
+  message: z.looseObject({ ts: z.string().optional() }).optional(),
+  actions: z.array(slackInteractiveActionSchema).optional(),
+});
+export type SlackInteractivePayload = z.output<typeof slackInteractivePayloadSchema>;

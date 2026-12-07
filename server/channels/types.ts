@@ -47,8 +47,12 @@ export interface AdapterContext<C extends Connection = Connection> {
   /** Persist server-derived identity fields (e.g. botUserId/username) back to
    * the connection config after a successful handshake. */
   updateConfig?: (fields: Partial<Connection>) => Promise<void>;
+  /** Read the latest connection config from the registry. */
+  configSnapshot?: () => C;
   /** Fetch the current connection's default model and available provider models. */
   modelSummary?: () => Promise<AdapterModelSummary>;
+  /** Update the connection's default Pi model on behalf of an operator. */
+  setDefaultPiModel?: (senderId: string, modelId: string) => Promise<void>;
 }
 
 export interface ChannelAdapter {
@@ -73,6 +77,8 @@ export interface ChannelAdapter {
   remembersOwnMessages?: boolean;
   isOwnMessage?(messageId: string): boolean;
   rememberOwnMessage?(messageId: string): void;
+  /** Refresh the channel's status dashboard card when configured. */
+  refreshDashboard?(): Promise<void>;
 }
 
 export type PairingStatus =

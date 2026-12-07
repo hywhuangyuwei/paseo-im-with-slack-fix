@@ -60,7 +60,13 @@ const strictObject = <T extends z.ZodRawShape>(shape: T) => z.object(shape).stri
 
 export const connectionSchema = z.discriminatedUnion("channel", [
   strictObject({ ...common, channel: z.literal("telegram"), username: z.string().regex(/^[A-Za-z0-9_]{4,64}$/), botUserId: z.string().min(1).max(64) }),
-  strictObject({ ...common, channel: z.literal("slack"), teamId: z.string().min(1).max(64), botUserId: z.string().min(1).max(64) }),
+  strictObject({
+    ...common,
+    channel: z.literal("slack"),
+    teamId: z.string().min(1).max(64),
+    botUserId: z.string().min(1).max(64),
+    dashboardChannelId: z.string().min(1).max(64).optional(),
+  }),
   strictObject({ ...common, channel: z.literal("discord"), botUserId: z.string().min(1).max(64), username: z.string().min(1).max(80) }),
   strictObject({ ...common, channel: z.literal("feishu"), appId: z.string().min(1).max(64), domain: z.enum(["feishu", "lark"]).default("feishu") }),
   strictObject({ ...common, channel: z.literal("dingtalk"), clientId: z.string().min(1).max(64) }),

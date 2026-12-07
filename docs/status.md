@@ -118,12 +118,14 @@
 - 协议边界：Paseo Pi 的 `message_update/text_delta` 是增量，assistant `message_end` 不单独投影到正文时间线；以投影快照及后续工具起点/新正文确认完整阶段，不能按短暂无变化判断完成。只读时间线始终关联原派发身份，仅接受带模型消息 ID 的正文；同 ID 的不同投影片段聚合，跨页的同一行按 seqStart 更新版本，分页用 endCursor，不以工具 seqEnd 跳行；详见 gotchas §15。
 - Agent participation: autonomous (implementation/deployment/push authorized by user); model: `nv-openrouter/openai/gpt-6.1-sol`。
 
-### Slack App Home（Home Tab）模型概览（2026-12-07 已部署）
+### Slack App Home & Dashboard 频道（2026-12-07 已部署）
 
-- 在 `server/channels/types.ts`（`AdapterContext.modelSummary`）、`server/choices.ts`（`readPiOutputPrices`）与 `server/manager.ts`（`Manager.modelSummaryFor`）提供实时模型摘要与输出单价（读取连接最新配置、`providers.snapshot()` 及 Pi `models.json` 的 `cost.output`）。
-- 在 `server/channels/slack/schema.ts` 与 `server/channels/slack/index.ts` 处理 `app_home_opened` 事件：仅响应 `tab === "home"` 的非机器人用户事件（按 `event_id` 去重，不触发 IM 聊天投递），调用 `views.publish` 发布对齐排版后的 Block Kit 模型概览页（置顶高亮默认模型及输出价；按 Provider 将标题与等宽对齐的 `MODEL / OUTPUT / ID` 表格合入同一 `section` 调整上下间距，价格右对齐、缺省显示 `-`、当前默认行以 `*` 标注；附 `!m` 快捷命令提示与连接信息；超长时自动按段切分并安全截断）。
-- 实机生效前提：Slack App 后台需开启 **App Home → Show Tabs → Home Tab**，并在 **Event Subscriptions → Subscribe to bot events** 添加 `app_home_opened`。
-- 验证：`npm run typecheck` 通过；`npm test` **180/180** 通过、`tests/choices.test.ts` **5/5** 通过（其中 `tests/channels/slack.test.ts` 40/40、`tests/manager.test.ts` 8/8），`check:package`、`check:runtime`、`check-redaction.mjs`、`check-docs-links.mjs` 与 `git diff --check` 全绿；`paseo plugin reload paseo-im --json` 热重载成功，插件保持 `enabled=true`、`status=running`。
+- 在 `server/channels/types.ts`（`AdapterContext.modelSummary` / `configSnapshot` / `setDefaultPiModel`、`ChannelAdapter.refreshDashboard`）、`server/choices.ts`（`readPiOutputPrices`）与 `server/manager.ts`（`Manager.modelSummaryFor` / `setDefaultPiModel` / `save` 自动刷新）提供实时模型摘要、Pi `models.json` `cost.output` 单价与默认模型变更联动。
+- 在 `shared/config.ts`（`SlackConnection.dashboardChannelId`）、`server/channels/slack/state.ts`（`dashboardChannelId` / `dashboardMessageTs`）、`server/channels/slack/schema.ts`（`slackInteractivePayloadSchema`）与 `server/channels/slack/index.ts` 实现：
+  - **Dashboard 专用频道**：支持多机器人同消息 `@bot1 @bot2 !dashboard bind` / `unbind`（仅操作员）；频道内隔离普通对话（不入 `Bridge` 不建 Agent），支持 `!refresh` 广播刷新全部部署卡片。
+  - **一部署一张常驻卡**：Socket Mode `hello`、`!m ... default`、`Manager.save` 与 `!refresh` 自动通过 `chat.update` 原位更新（删卡自动 `chat.postMessage` 补发），展示在线状态、默认模型与等宽对齐的 `MODEL / OUTPUT / ID` 表，并带 `🔄 刷新` 按钮与 Pi 默认模型 `static_select` 下拉（`interactive` `block_actions` 天然按 App 隔离且校验操作员权限）。
+  - **App Home（Home Tab）**：`app_home_opened(tab=home)` 保持可用（关掉 Slack App 后台 Home Tab 即退回 DM Messages 首屏）。
+- 验证：`npm run typecheck` 通过；`npm test` **183/183** 通过、`tests/choices.test.ts` **5/5** 通过（其中 `tests/channels/slack.test.ts` 42/42、`tests/manager.test.ts` 9/9），`check:package`、`check:runtime`、`check-redaction.mjs`、`check-docs-links.mjs` 与 `git diff --check` 全绿；`paseo plugin reload paseo-im --json` 热重载成功，插件保持 `enabled=true`、`status=running`。
 - Agent participation: autonomous (local reload performed per user request); model: `antigravity/gemini-4-hydrogen`。
 
 ## 2. 缺陷修复索引（实机调试全记录，按主题）

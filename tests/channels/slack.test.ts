@@ -1610,3 +1610,299 @@ test("App Home：views.publish 失败仅记告警日志，不污染连接错误�
     harness.cleanup();
   }
 });
+
+test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑与权限校验", async () => {
+  const harness = makeHarness();
+  harness.ctx.config = slackConfig({
+    policy: {
+      groupAdmission: "approval",
+      directMessages: "everyone",
+      groupUsers: "operators",
+      operators: ["U_OP"],
+      invocation: "mentions",
+    },
+    target: {
+      kind: "workspace",
+      workspaceId: "ws-1",
+      profile: { provider: "pi/self-google/gemini-4-hydrogen", systemPrompt: "" },
+    },
+  });
+  let currentConfig = harness.ctx.config;
+  harness.ctx.configSnapshot = () => currentConfig;
+  harness.ctx.updateConfig = async (fields) => {
+    currentConfig = { ...currentConfig, ...fields } as SlackConnection;
+  };
+  harness.ctx.modelSummary = async () => ({
+    defaultModel: currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
+    targetKind: "workspace",
+    providers: [
+      {
+        id: "pi",
+        label: "Pi",
+        models: [
+          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", outputPrice: 7.5 },
+          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", outputPrice: 15.2 },
+        ],
+      },
+    ],
+  });
+  harness.ctx.setDefaultPiModel = async (senderId, modelId) => {
+    if (senderId !== "U_OP") throw new UserFacingError("只有操作员可以修改");
+    currentConfig = {
+      ...currentConfig,
+      target: {
+        kind: "workspace",
+        workspaceId: "ws-1",
+        profile: { provider: `pi/${modelId}`, systemPrompt: "" },
+      },
+    };
+  };
+
+  const socket = new FakeSocket();
+  const { calls, rest } = fakeRest((call, index) => {
+    if (call.method === "chat.postMessage") return { ok: true, ts: "1700000300.000100" };
+    if (call.method === "chat.update") return { ok: true, ts: call.body.ts };
+    if (call.method === "chat.postEphemeral") return { ok: true };
+    return defaultRestHandler()(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    // 1. 非操作员尝试绑定被拒绝，不修改配置也不进 Bridge
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-deny",
+      payload: {
+        ...appMentionPayload({ channel: "C0DASH", user: "U_STRANGER", text: "<@UBOT01> !dashboard bind", ts: "1700000300.000010" }),
+        event_id: "EvDashDeny",
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "chat.postEphemeral"));
+    assert.equal(currentConfig.dashboardChannelId, undefined);
+    assert.equal(harness.emitted.length, 0);
+
+    // 2. 操作员在多机器人同条消息中绑定，发布卡片并记录 dashboardChannelId
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-bind",
+      payload: {
+        type: "event_callback",
+        event_id: "EvDashBind",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "app_mention",
+          channel: "C0DASH",
+          channel_type: "group",
+          user: "U_OP",
+          text: "<@UBOT01> <@UOTHER> !dashboard bind",
+          ts: "1700000300.000020",
+        },
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "chat.postMessage"));
+    assert.equal(currentConfig.dashboardChannelId, "C0DASH");
+    const posted = calls.find((c) => c.method === "chat.postMessage")!;
+    assert.equal(posted.body.channel, "C0DASH");
+    const postedBlocks = posted.body.blocks as { type: string; elements?: { action_id?: string }[]; text?: { text?: string } }[];
+    assert.ok(postedBlocks.length <= 50);
+    assert.match(JSON.stringify(postedBlocks), /\$7\.50\/M/);
+    assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_refresh")));
+    assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_set_default_model")));
+    assert.equal(harness.emitted.length, 0);
+
+    // 3. 广播 !refresh（无需 @）触发原位 chat.update
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-refresh",
+      payload: {
+        type: "event_callback",
+        event_id: "EvDashRefresh",
+        api_app_id: "A0TEST01",
+        event: {
+          type: "message",
+          channel: "C0DASH",
+          channel_type: "group",
+          user: "U_OP",
+          text: "!refresh",
+          ts: "1700000301.000010",
+        },
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "chat.update"));
+    const updated = calls.find((c) => c.method === "chat.update")!;
+    assert.equal(updated.body.ts, "1700000300.000100");
+    assert.equal(harness.emitted.length, 0);
+
+    // 4. Dashboard 频道内的普通 @ 消息被隔离，不创建会话，仅发临时提示
+    const ephemeralCountBefore = calls.filter((c) => c.method === "chat.postEphemeral").length;
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-chat",
+      payload: {
+        ...appMentionPayload({ channel: "C0DASH", user: "U_OP", text: "<@UBOT01> 帮我看看代码", ts: "1700000302.000010" }),
+        event_id: "EvDashChat",
+      },
+    });
+    await waitFor(() => calls.filter((c) => c.method === "chat.postEphemeral").length > ephemeralCountBefore);
+    assert.equal(harness.emitted.length, 0);
+
+    // 5. 解绑后恢复正常消息投递
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-unbind",
+      payload: {
+        ...appMentionPayload({ channel: "C0DASH", user: "U_OP", text: "<@UBOT01> !dashboard unbind", ts: "1700000303.000010" }),
+        event_id: "EvDashUnbind",
+      },
+    });
+    await waitFor(() => currentConfig.dashboardChannelId === undefined);
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-dash-after-unbind",
+      payload: {
+        ...appMentionPayload({ channel: "C0DASH", user: "U_OP", text: "<@UBOT01> 恢复对话", ts: "1700000304.000010" }),
+        event_id: "EvDashAfterUnbind",
+      },
+    });
+    await waitFor(() => harness.emitted.length === 1);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});
+
+test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型及删卡自动重发", async () => {
+  const harness = makeHarness();
+  harness.ctx.config = slackConfig({
+    dashboardChannelId: "C0DASH",
+    policy: {
+      groupAdmission: "approval",
+      directMessages: "everyone",
+      groupUsers: "operators",
+      operators: ["U_OP"],
+      invocation: "mentions",
+    },
+    target: {
+      kind: "workspace",
+      workspaceId: "ws-1",
+      profile: { provider: "pi/self-google/gemini-4-hydrogen", systemPrompt: "" },
+    },
+  });
+  let currentConfig = harness.ctx.config;
+  harness.ctx.configSnapshot = () => currentConfig;
+  harness.ctx.modelSummary = async () => ({
+    defaultModel: currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
+    targetKind: "workspace",
+    providers: [
+      {
+        id: "pi",
+        label: "Pi",
+        models: [
+          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", outputPrice: 7.5 },
+          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", outputPrice: 15.2 },
+        ],
+      },
+    ],
+  });
+  harness.ctx.setDefaultPiModel = async (_senderId, modelId) => {
+    currentConfig = {
+      ...currentConfig,
+      target: {
+        kind: "workspace",
+        workspaceId: "ws-1",
+        profile: { provider: `pi/${modelId}`, systemPrompt: "" },
+      },
+    };
+  };
+
+  let postCount = 0;
+  let simulateMissingOnUpdate = false;
+  const socket = new FakeSocket();
+  const { calls, rest } = fakeRest((call, index) => {
+    if (call.method === "chat.postMessage") {
+      postCount += 1;
+      return { ok: true, ts: `1700000400.000${postCount}00` };
+    }
+    if (call.method === "chat.update") {
+      if (simulateMissingOnUpdate) {
+        simulateMissingOnUpdate = false;
+        return new SlackApiError("Slack chat.update 调用失败（message_not_found）", {
+          providerCode: "message_not_found",
+        });
+      }
+      return { ok: true, ts: call.body.ts };
+    }
+    if (call.method === "chat.postEphemeral") return { ok: true };
+    return defaultRestHandler()(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    // hello 自动发布第一张卡片
+    await waitFor(() => calls.some((c) => c.method === "chat.postMessage"));
+    assert.equal(postCount, 1);
+
+    // 点击刷新按钮 → ACK + 原位 chat.update
+    socket.emitJson({
+      type: "interactive",
+      envelope_id: "env-btn-refresh",
+      payload: {
+        type: "block_actions",
+        user: { id: "U_OP" },
+        channel: { id: "C0DASH" },
+        message: { ts: "1700000400.000100" },
+        actions: [{ action_id: "paseo_dashboard_refresh", type: "button", value: "refresh" }],
+      },
+    });
+    await waitFor(() => calls.some((c) => c.method === "chat.update"));
+    assert.ok(socket.sent.some((raw) => raw.includes("env-btn-refresh")));
+
+    // 下拉选择新默认模型 → 修改默认模型并原位刷新卡片
+    socket.emitJson({
+      type: "interactive",
+      envelope_id: "env-select-model",
+      payload: {
+        type: "block_actions",
+        user: { id: "U_OP" },
+        channel: { id: "C0DASH" },
+        message: { ts: "1700000400.000100" },
+        actions: [
+          {
+            action_id: "paseo_dashboard_set_default_model",
+            type: "static_select",
+            selected_option: { value: "nv-infer/gcp/google/gemini-4-argon" },
+          },
+        ],
+      },
+    });
+    await waitFor(() => calls.filter((c) => c.method === "chat.update").length >= 2);
+    assert.equal(
+      currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
+      "pi/nv-infer/gcp/google/gemini-4-argon",
+    );
+    const secondUpdate = calls.filter((c) => c.method === "chat.update")[1]!;
+    assert.match(JSON.stringify(secondUpdate.body.blocks), /pi\/nv-infer\/gcp\/google\/gemini-4-argon/);
+
+    // 卡片被删除（chat.update 返回 message_not_found）→ 自动补发新卡片
+    simulateMissingOnUpdate = true;
+    await adapter.refreshDashboard();
+    assert.equal(postCount, 2);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});
