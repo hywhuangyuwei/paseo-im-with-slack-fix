@@ -34,7 +34,7 @@ async function fixture(t: TestContext) {
   const events: string[] = [];
   const deferred: string[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
-  const createdPayloads: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string> }[] = [];
+  const createdPayloads: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string>; title?: string }[] = [];
   let createCount = 0;
   let failSwitch = false;
   let confirmSwitch = true;
@@ -69,7 +69,7 @@ async function fixture(t: TestContext) {
     ] }) },
     agents: { ref: (id: string) => { const agent = agents.get(id); assert.ok(agent, `missing ${id}`); return agent; } },
     workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: "/workspace" }),
-      agents: { create: async (payload: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string> }) => {
+      agents: { create: async (payload: { config: { provider: string; modeId?: string; thinkingOptionId?: string }; labels: Record<string, string>; title?: string }) => {
         createdPayloads.push(payload);
         const id = `agent-${++createCount}`;
         const parsed = splitSpec(payload.config.provider);
@@ -697,4 +697,25 @@ test("deferred switch rejection is delivered and remains recoverable after reloa
   assert.match(h.sent.at(-1)!.text, /模型切换失败，正文未发送/);
   assert.equal(h.events.some((event) => event.endsWith(":body")), false);
   t.mock.timers.reset();
+});
+
+test("new workspace-routed conversations generate concise 2-char uuid + 5-char title and preserve it", async (t) => {
+  const h = await fixture(t);
+  await h.send("m1", "帮我查一下这个报错");
+  assert.equal(h.createdPayloads.length, 1);
+  assert.match(h.createdPayloads[0]!.title ?? "", /^Test · dm · [0-9a-f]{2} · 帮我查一下$/);
+  const firstConvTitle = h.state.get().conversations["dm:chat-1:thread-1"]?.title;
+  assert.match(firstConvTitle ?? "", /^[0-9a-f]{2} · 帮我查一下$/);
+
+  await h.send("m2", "继续追问另一件事");
+  assert.equal(h.createdPayloads.length, 1);
+  assert.equal(h.state.get().conversations["dm:chat-1:thread-1"]?.title, firstConvTitle);
+
+  await h.send("m3", "!m argon\n排查登录失败原因", "thread-2");
+  assert.equal(h.createdPayloads.length, 2);
+  assert.match(h.createdPayloads[1]!.title ?? "", /^Test · dm · [0-9a-f]{2} · 排查登录失$/);
+
+  await h.send("m4", "!m argon", "thread-3");
+  assert.equal(h.createdPayloads.length, 3);
+  assert.match(h.createdPayloads[2]!.title ?? "", /^Test · dm · [0-9a-f]{2} · 新对话$/);
 });

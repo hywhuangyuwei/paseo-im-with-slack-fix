@@ -18,7 +18,7 @@ import { splitChunks } from "./format/chunks.ts";
 import { isAuthorized, deniedHint } from "./policy.ts";
 import { createProgressSink, type ProgressSink } from "./progress.ts";
 import { requireDefaultPiTarget } from "./registry.ts";
-import { CONNECTION_LABEL, CONVERSATION_LABEL, Router } from "./routing.ts";
+import { CONNECTION_LABEL, CONVERSATION_LABEL, Router, buildConversationTitle } from "./routing.ts";
 import { mapProviderChoices } from "./choices.ts";
 import {
   deliveryQueueKey,
@@ -835,11 +835,12 @@ export class Bridge {
       }
     }
     if (!job.agentId) {
+      const firstText = command ? command.body : job.text;
       const prepared = await this.router.prepare(
         this.deps.config(),
         this.deps.state,
         job.conversationKey,
-        "",
+        buildConversationTitle(firstText),
         providerOverride ? { provider: providerOverride } : undefined,
       );
       job = this.deps.state.updateJob(job.messageId, { agentId: prepared.agentId, routeKey: job.conversationKey }) ?? job;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type { Connection, Target } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
@@ -7,6 +8,30 @@ import type { StateStore } from "./state-store.ts";
 
 export const CONNECTION_LABEL = "im/connection";
 export const CONVERSATION_LABEL = "im/conversation";
+const TITLE_PREVIEW_CHARS = 5;
+const FALLBACK_PREVIEW = "新对话";
+
+export function conversationKind(conversationKey: string): "dm" | "group" | null {
+  if (conversationKey.startsWith("dm:")) return "dm";
+  if (conversationKey.startsWith("group:")) return "group";
+  return null;
+}
+
+export function summarizeConversationText(text?: string | null, maxChars = TITLE_PREVIEW_CHARS): string {
+  const normalized = (text ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return FALLBACK_PREVIEW;
+  return Array.from(normalized).slice(0, maxChars).join("").trim() || FALLBACK_PREVIEW;
+}
+
+export function buildConversationTitle(text?: string | null, shortId = randomUUID().slice(0, 2)): string {
+  return `${shortId} · ${summarizeConversationText(text)}`;
+}
+
+export function formatAgentTitle(connectionName: string, conversationKey: string, title: string): string {
+  if (!title) return `${connectionName} · ${conversationKey}`;
+  const kind = conversationKind(conversationKey);
+  return kind ? `${connectionName} · ${kind} · ${title}` : `${connectionName} · ${title}`;
+}
 
 export interface PrepareResult {
   agentId: string;
@@ -103,7 +128,7 @@ export class Router {
         systemPrompt: profile.systemPrompt,
       },
       labels: { [CONNECTION_LABEL]: config.id, [CONVERSATION_LABEL]: conversationKey },
-      title: `${config.name} · ${title || conversationKey}`,
+      title: formatAgentTitle(config.name, conversationKey, title),
     });
 
     const isAlive = (

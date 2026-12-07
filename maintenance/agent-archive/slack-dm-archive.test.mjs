@@ -22,7 +22,7 @@ assert.throws(() => connectionIds({}));
 for (const name of ['Slack GCP', 'dm GCP', 'renamed connection', '', null]) {
   assert.deepEqual(connectionIds({connections:[{...config.connections[0],name}]}), [id]);
 }
-for (const title of ['Slack GCP · dm:chat-1:thread-1', 'dm / SLACK AWS', 'sLaCk GCP dM', 'Slack-dm-extra']) {
+for (const title of ['Slack GCP · dm:chat-1:thread-1', 'Slack GCP · dm · a3 · 帮我查一下', 'dm / SLACK AWS', 'sLaCk GCP dM', 'Slack-dm-extra']) {
   assert.ok(matchesAgentTitle({title}));
   assert.ok(check({...base,title}));
 }

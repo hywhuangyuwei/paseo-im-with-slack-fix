@@ -2,7 +2,14 @@
 /** routing 迁移纯函数：改连接去向时跟随旧 agent 的会话/绑定迁移规则。 */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { migrateBindingTargets, migrateConversationTargets } from "../server/routing.ts";
+import {
+  buildConversationTitle,
+  conversationKind,
+  formatAgentTitle,
+  migrateBindingTargets,
+  migrateConversationTargets,
+  summarizeConversationText,
+} from "../server/routing.ts";
 import type { Target } from "../shared/config.ts";
 
 const agent = (id: string) => ({ kind: "agent", agentId: id, sharedHistory: true }) as Target;
@@ -60,5 +67,37 @@ describe("migrateBindingTargets", () => {
       workspace("wks-1"),
     );
     assert.deepEqual(result, { "dm:b": agent("other-agent") });
+  });
+});
+
+describe("conversation title helpers", () => {
+  it("conversationKind extracts dm/group and returns null otherwise", () => {
+    assert.equal(conversationKind("dm:D123:1733.456"), "dm");
+    assert.equal(conversationKind("group:C123:1733.456"), "group");
+    assert.equal(conversationKind("custom:abc"), null);
+  });
+
+  it("summarizeConversationText takes first 5 code points and falls back on empty", () => {
+    assert.equal(summarizeConversationText("帮我查一下这个报错"), "帮我查一下");
+    assert.equal(summarizeConversationText("  \n hello   world "), "hello");
+    assert.equal(summarizeConversationText("🚀部署生产环境了"), "🚀部署生产");
+    assert.equal(summarizeConversationText("   \n\t "), "新对话");
+    assert.equal(summarizeConversationText(null), "新对话");
+  });
+
+  it("buildConversationTitle combines 2-char uuid and 5-char summary", () => {
+    assert.equal(buildConversationTitle("帮我查一下这个报错", "a3"), "a3 · 帮我查一下");
+    assert.match(buildConversationTitle("你好世界啊"), /^[0-9a-f]{2} · 你好世界啊$/);
+  });
+
+  it("formatAgentTitle produces A · B · C keeping Slack & dm for archival", () => {
+    const title = formatAgentTitle("Slack GCP", "dm:D123:1733.456", "a3 · 帮我查一下");
+    assert.equal(title, "Slack GCP · dm · a3 · 帮我查一下");
+    assert.match(title, /slack/i);
+    assert.match(title, /dm/i);
+
+    assert.equal(formatAgentTitle("Feishu", "group:oc_1:om_1", "1f · 周报整理"), "Feishu · group · 1f · 周报整理");
+    assert.equal(formatAgentTitle("Custom", "thread-1", "1f · 周报整理"), "Custom · 1f · 周报整理");
+    assert.equal(formatAgentTitle("Slack GCP", "dm:D123:1733.456", ""), "Slack GCP · dm:D123:1733.456");
   });
 });

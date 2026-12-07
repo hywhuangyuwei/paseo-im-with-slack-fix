@@ -90,6 +90,14 @@
 - 新增 `server/pi-model-extension.ts`（并在 `package.json` 声明 `pi.extensions`），通过 `pi.on("input")` 拦截首行 `!m`，使非 IM 的 Paseo / Pi 会话同样支持裸 `!m` 查询、`!m 关键词` 纯切换及 `!m 关键词\n正文` 当轮切换。
 - 精简并统一 IM 桥接（`server/bridge.ts`）与 Pi 扩展（`server/pi-model-extension.ts`）的切换提示为 `formatModelSwitchNotice(modelId)`：`✅ 已切换模型：<modelId>`。
 
+### 精简 IM 会话标题格式（2026-12-07）
+
+- 为工作区新建的 IM 会话生成精简可读的标题，替代原本过长的 `${config.name} · ${conversationKey}`：
+  - `server/bridge.ts` 在首次创建 agent 时通过 `buildConversationTitle` 提取首条消息前 5 个字符（自动剥离 `!m` 命令前缀并折叠空白；纯命令或空文本兜底为 `新对话`），搭配 2 位十六进制短 UUID，格式为 `<2位uuid> · <前5字>`，并持久化到 `state.conversations[key].title` 供 IM 管理界面展示。
+  - `server/routing.ts` 通过 `formatAgentTitle` 将 Paseo Agent 标题格式化为 `${config.name} · ${kind} · <2位uuid> · <前5字>`（`kind` 为 `dm` 或 `group`，未携带时省略），保留连接名与 `dm`/`group` 标识，使 `maintenance/agent-archive/slack-dm-archive.mjs` 现有标题归档规则无需改动。
+- 验证：修改前 `npm run typecheck && npm test` 171/171 通过；修改后双侧 typecheck、默认测试 **176/176**、`check:package`、`check:runtime`、脱敏与文档链接守卫及 `git diff --check` 全绿。
+- Agent participation: autonomous (reviewed by user); model: `antigravity/gemini-4-hydrogen`。
+
 ### 首条消息 `!m` 跨 provider 选型（2026-11-29 已部署）
 
 - 放开新 thread 首条消息的 `!m` 范围：尚未创建 agent 时跨全部可用 provider 解析目标模型，通过 `Router.prepare(..., { provider })` 直接按目标 `provider/modelId` 创建独占会话（跨 provider 创建时不沿用默认 profile 的 `modeId`/`thinkingOptionId`），支持纯命令创建与带正文首条触发。
