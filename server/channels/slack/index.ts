@@ -433,17 +433,15 @@ function buildDashboardMessagePayload(
   const statusLine = `🟢 *${safeName}*   \`在线\`   ·   更新于 \`${formatTimeHms(updatedAtMs)}\`${
     teamId && teamId !== "__pending__" ? `   ·   工作区 \`${escapeInlineCode(teamId)}\`` : ""
   }`;
-  const blocks: Record<string, unknown>[] = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `${statusLine}\n${heading}：${body}`,
-      },
-    },
-  ];
-
-  pushModelOverviewBlocks(blocks, summary, MAX_MESSAGE_BLOCKS);
+  const totalModels = summary.providers.reduce((sum, provider) => sum + provider.models.length, 0);
+  const providersSummary = summary.providers.length
+    ? `${summary.providers
+        .map(
+          (provider) =>
+            `\`${escapeInlineCode(provider.label || provider.id)}\` (${provider.models.length})`,
+        )
+        .join("  ·  ")}  ·  共 *${totalModels}* 个模型`
+    : "_暂无可用模型_";
 
   const actionElements: Record<string, unknown>[] = [
     {
@@ -456,22 +454,53 @@ function buildDashboardMessagePayload(
   const select = canSwitchDefault ? buildDashboardPiSelect(summary) : null;
   if (select) actionElements.push(select);
 
-  blocks.push(
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `${statusLine}\n${heading}：${body}\n*支持 Provider*：${providersSummary}`,
+      },
+    },
     { type: "actions", elements: actionElements },
     {
       type: "context",
       elements: [
         {
           type: "mrkdwn",
-          text: "💡 `!refresh` 广播刷新全部卡片  ·  输出价格单位：USD / 1M tokens",
+          text: "💡 `!refresh` 广播刷新全部卡片  ·  全量模型与输出价格见下方 Thread 回复",
         },
       ],
     },
     { type: "divider" },
-  );
+  ];
 
   const fallbackText = `${connectionName.trim() || "Slack"} · ${summary.defaultModel ?? "未配置默认模型"}`;
   return { text: fallbackText, blocks };
+}
+
+function buildDashboardThreadReplyPayload(
+  connectionName: string,
+  summary: AdapterModelSummary,
+  updatedAtMs: number,
+): { text: string; blocks: Record<string, unknown>[] } {
+  const safeName = escapeBoldText(connectionName.trim() || "Slack");
+  const totalModels = summary.providers.reduce((sum, provider) => sum + provider.models.length, 0);
+  const blocks: Record<string, unknown>[] = [];
+  pushModelOverviewBlocks(blocks, summary, MAX_MESSAGE_BLOCKS);
+  blocks.push({
+    type: "context",
+    elements: [
+      {
+        type: "mrkdwn",
+        text: `*${safeName}*  ·  共 ${summary.providers.length} 个 Provider · ${totalModels} 个模型  ·  更新于 \`${formatTimeHms(updatedAtMs)}\`  ·  输出价格单位：USD / 1M tokens`,
+      },
+    ],
+  });
+  return {
+    text: `${connectionName.trim() || "Slack"} 可用模型全量列表（${totalModels}）`,
+    blocks,
+  };
 }
 
 interface ActiveStream {
@@ -946,6 +975,7 @@ export class SlackAdapter implements ChannelAdapter {
       if (this.#state.dashboardChannelId !== channelId) {
         this.#state.dashboardChannelId = channelId;
         this.#state.dashboardMessageTs = undefined;
+        this.#state.dashboardThreadReplyTs = undefined;
         this.#persistState();
       }
       await this.#publishDashboardCard(channelId);
@@ -974,6 +1004,7 @@ export class SlackAdapter implements ChannelAdapter {
     }
     this.#state.dashboardChannelId = undefined;
     this.#state.dashboardMessageTs = undefined;
+    this.#state.dashboardThreadReplyTs = undefined;
     this.#persistState();
     await this.#postEphemeralQuiet(
       channelId,
@@ -1049,71 +1080,107 @@ export class SlackAdapter implements ChannelAdapter {
         this.#ctx.log("warn", `Slack Dashboard 获取模型信息失败：${asError(error).message}`);
         summary = fallbackModelSummary(config);
       }
-      const { text, blocks } = buildDashboardMessagePayload(
+      const now = Date.now();
+      const card = buildDashboardMessagePayload(
         config.name,
         this.#teamId,
         summary,
-        Date.now(),
+        now,
         Boolean(this.#ctx.setDefaultPiModel),
       );
+      const reply = buildDashboardThreadReplyPayload(config.name, summary, now);
 
-      let targetTs =
-        this.#state.dashboardChannelId === channelId
-          ? (this.#state.dashboardMessageTs ?? preferredTs)
-          : preferredTs;
-      if (targetTs) {
-        try {
-          await this.#deps.rest("chat.update", {
-            channel: channelId,
-            ts: targetTs,
-            text,
-            blocks,
-          });
-          if (
-            this.#state.dashboardChannelId !== channelId ||
-            this.#state.dashboardMessageTs !== targetTs
-          ) {
-            this.#state.dashboardChannelId = channelId;
-            this.#state.dashboardMessageTs = targetTs;
-            this.#persistState();
-          }
-          this.#rememberOwn(targetTs);
-          return;
-        } catch (error) {
-          if (error instanceof SlackApiError && error.providerCode === "message_not_modified") {
-            return;
-          }
-          if (
-            error instanceof SlackApiError &&
-            DASHBOARD_REPOST_CODES.includes(error.providerCode)
-          ) {
-            targetTs = undefined;
-          } else {
-            this.#ctx.log("warn", `Slack Dashboard 更新卡片失败：${asError(error).message}`);
-            return;
-          }
-        }
-      }
+      const sameChannel = this.#state.dashboardChannelId === channelId;
+      const existingParentTs = sameChannel
+        ? (this.#state.dashboardMessageTs ?? preferredTs)
+        : preferredTs;
+      const parentResult = await this.#upsertDashboardMessage({
+        channelId,
+        existingTs: existingParentTs,
+        text: card.text,
+        blocks: card.blocks,
+        label: "Dashboard 卡片",
+      });
+      if (!parentResult.ts) return;
 
-      try {
-        const posted = await this.#deps.rest("chat.postMessage", {
-          channel: channelId,
-          text,
-          blocks,
-          unfurl_links: false,
-          unfurl_media: false,
-        });
-        const postedTs = asText(posted.ts);
-        if (postedTs) {
-          this.#state.dashboardChannelId = channelId;
-          this.#state.dashboardMessageTs = postedTs;
-          this.#rememberOwn(postedTs);
-          this.#persistState();
-        }
-      } catch (error) {
-        this.#ctx.log("warn", `Slack Dashboard 发送卡片失败：${asError(error).message}`);
+      const existingReplyTs =
+        sameChannel && !parentResult.reposted && existingParentTs === parentResult.ts
+          ? this.#state.dashboardThreadReplyTs
+          : undefined;
+      const replyResult = await this.#upsertDashboardMessage({
+        channelId,
+        threadTs: parentResult.ts,
+        existingTs: existingReplyTs,
+        text: reply.text,
+        blocks: reply.blocks,
+        label: "Dashboard 模型详情回复",
+      });
+
+      if (
+        this.#state.dashboardChannelId !== channelId ||
+        this.#state.dashboardMessageTs !== parentResult.ts ||
+        this.#state.dashboardThreadReplyTs !== replyResult.ts
+      ) {
+        this.#state.dashboardChannelId = channelId;
+        this.#state.dashboardMessageTs = parentResult.ts;
+        this.#state.dashboardThreadReplyTs = replyResult.ts;
+        this.#persistState();
       }
     });
+  }
+
+  async #upsertDashboardMessage(options: {
+    channelId: string;
+    threadTs?: string;
+    existingTs?: string;
+    text: string;
+    blocks: Record<string, unknown>[];
+    label: string;
+  }): Promise<{ ts?: string; reposted: boolean }> {
+    let targetTs = options.existingTs;
+    if (targetTs) {
+      try {
+        await this.#deps.rest("chat.update", {
+          channel: options.channelId,
+          ts: targetTs,
+          text: options.text,
+          blocks: options.blocks,
+        });
+        this.#rememberOwn(targetTs);
+        return { ts: targetTs, reposted: false };
+      } catch (error) {
+        if (error instanceof SlackApiError && error.providerCode === "message_not_modified") {
+          this.#rememberOwn(targetTs);
+          return { ts: targetTs, reposted: false };
+        }
+        if (
+          error instanceof SlackApiError &&
+          DASHBOARD_REPOST_CODES.includes(error.providerCode)
+        ) {
+          targetTs = undefined;
+        } else {
+          this.#ctx.log("warn", `Slack ${options.label}更新失败：${asError(error).message}`);
+          return { ts: targetTs, reposted: false };
+        }
+      }
+    }
+
+    try {
+      const posted = await this.#deps.rest("chat.postMessage", {
+        channel: options.channelId,
+        ...(options.threadTs ? { thread_ts: options.threadTs } : {}),
+        text: options.text,
+        blocks: options.blocks,
+        unfurl_links: false,
+        unfurl_media: false,
+      });
+      const postedTs = asText(posted.ts);
+      if (postedTs) this.#rememberOwn(postedTs);
+      return { ts: postedTs, reposted: true };
+    } catch (error) {
+      this.#ctx.log("warn", `Slack ${options.label}发送失败：${asError(error).message}`);
+      return { reposted: false };
+    }
   }
 
   async #postEphemeralQuiet(channelId: string, userId: string, text: string): Promise<void> {

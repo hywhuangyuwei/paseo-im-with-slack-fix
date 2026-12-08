@@ -1658,9 +1658,13 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
     };
   };
 
+  let postCount = 0;
   const socket = new FakeSocket();
   const { calls, rest } = fakeRest((call, index) => {
-    if (call.method === "chat.postMessage") return { ok: true, ts: "1700000300.000100" };
+    if (call.method === "chat.postMessage") {
+      postCount += 1;
+      return { ok: true, ts: `1700000300.000${postCount}00` };
+    }
     if (call.method === "chat.update") return { ok: true, ts: call.body.ts };
     if (call.method === "chat.postEphemeral") return { ok: true };
     return defaultRestHandler()(call, index);
@@ -1706,18 +1710,30 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
         },
       },
     });
-    await waitFor(() => calls.some((c) => c.method === "chat.postMessage"));
+    await waitFor(() => calls.filter((c) => c.method === "chat.postMessage").length === 2);
     assert.equal(currentConfig.dashboardChannelId, "C0DASH");
-    const posted = calls.find((c) => c.method === "chat.postMessage")!;
-    assert.equal(posted.body.channel, "C0DASH");
-    const postedBlocks = posted.body.blocks as { type: string; elements?: { action_id?: string }[]; text?: { text?: string } }[];
+    const postMessages = calls.filter((c) => c.method === "chat.postMessage");
+    const postedCard = postMessages[0]!;
+    const postedReply = postMessages[1]!;
+    assert.equal(postedCard.body.channel, "C0DASH");
+    assert.equal(postedCard.body.thread_ts, undefined);
+    const cardJson = JSON.stringify(postedCard.body.blocks);
+    assert.match(cardJson, /支持 Provider/);
+    assert.match(cardJson, /Pi.*\(2\)/);
+    assert.match(cardJson, /\$7\.50\/M/);
+    assert.doesNotMatch(cardJson, /MODEL\s+OUTPUT\s+ID/);
+    const postedBlocks = postedCard.body.blocks as { type: string; elements?: { action_id?: string }[]; text?: { text?: string } }[];
     assert.ok(postedBlocks.length <= 50);
-    assert.match(JSON.stringify(postedBlocks), /\$7\.50\/M/);
     assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_refresh")));
     assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_set_default_model")));
+    assert.equal(postedReply.body.channel, "C0DASH");
+    assert.equal(postedReply.body.thread_ts, "1700000300.000100");
+    const replyJson = JSON.stringify(postedReply.body.blocks);
+    assert.match(replyJson, /MODEL\s+OUTPUT\s+ID/);
+    assert.match(replyJson, /\$15\.20\/M/);
     assert.equal(harness.emitted.length, 0);
 
-    // 3. 广播 !refresh（无需 @）触发原位 chat.update
+    // 3. 广播 !refresh（无需 @）触发主卡与 thread 回复原位 chat.update
     socket.emitJson({
       type: "events_api",
       envelope_id: "env-dash-refresh",
@@ -1735,9 +1751,10 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
         },
       },
     });
-    await waitFor(() => calls.some((c) => c.method === "chat.update"));
-    const updated = calls.find((c) => c.method === "chat.update")!;
-    assert.equal(updated.body.ts, "1700000300.000100");
+    await waitFor(() => calls.filter((c) => c.method === "chat.update").length === 2);
+    const updates = calls.filter((c) => c.method === "chat.update");
+    assert.equal(updates[0]!.body.ts, "1700000300.000100");
+    assert.equal(updates[1]!.body.ts, "1700000300.000200");
     assert.equal(harness.emitted.length, 0);
 
     // 4. Dashboard 频道内的普通 @ 消息被隔离，不创建会话，仅发临时提示
@@ -1852,11 +1869,11 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
     });
     await startWithSocket(adapter, socket);
 
-    // hello 自动发布第一张卡片
-    await waitFor(() => calls.some((c) => c.method === "chat.postMessage"));
-    assert.equal(postCount, 1);
+    // hello 自动发布精简主卡 + thread 全量回复
+    await waitFor(() => calls.filter((c) => c.method === "chat.postMessage").length === 2);
+    assert.equal(postCount, 2);
 
-    // 点击刷新按钮 → ACK + 原位 chat.update
+    // 点击刷新按钮 → ACK + 原位更新主卡与 thread 回复
     socket.emitJson({
       type: "interactive",
       envelope_id: "env-btn-refresh",
@@ -1868,10 +1885,10 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
         actions: [{ action_id: "paseo_dashboard_refresh", type: "button", value: "refresh" }],
       },
     });
-    await waitFor(() => calls.some((c) => c.method === "chat.update"));
+    await waitFor(() => calls.filter((c) => c.method === "chat.update").length === 2);
     assert.ok(socket.sent.some((raw) => raw.includes("env-btn-refresh")));
 
-    // 下拉选择新默认模型 → 修改默认模型并原位刷新卡片
+    // 下拉选择新默认模型 → 修改默认模型并原位刷新主卡与 thread 回复
     socket.emitJson({
       type: "interactive",
       envelope_id: "env-select-model",
@@ -1889,18 +1906,21 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
         ],
       },
     });
-    await waitFor(() => calls.filter((c) => c.method === "chat.update").length >= 2);
+    await waitFor(() => calls.filter((c) => c.method === "chat.update").length >= 4);
     assert.equal(
       currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
       "pi/nv-infer/gcp/google/gemini-4-argon",
     );
-    const secondUpdate = calls.filter((c) => c.method === "chat.update")[1]!;
-    assert.match(JSON.stringify(secondUpdate.body.blocks), /pi\/nv-infer\/gcp\/google\/gemini-4-argon/);
+    const latestUpdates = calls.filter((c) => c.method === "chat.update").slice(-2);
+    assert.match(JSON.stringify(latestUpdates[0]!.body.blocks), /pi\/nv-infer\/gcp\/google\/gemini-4-argon/);
+    assert.match(JSON.stringify(latestUpdates[1]!.body.blocks), /\* G4-Argon-NV/);
 
-    // 卡片被删除（chat.update 返回 message_not_found）→ 自动补发新卡片
+    // 主卡被删除（chat.update 返回 message_not_found）→ 自动补发新主卡及新 thread 回复
     simulateMissingOnUpdate = true;
     await adapter.refreshDashboard();
-    assert.equal(postCount, 2);
+    assert.equal(postCount, 4);
+    const repostReply = calls.filter((c) => c.method === "chat.postMessage")[3]!;
+    assert.equal(repostReply.body.thread_ts, "1700000400.000300");
   } finally {
     await adapter?.stop();
     harness.cleanup();

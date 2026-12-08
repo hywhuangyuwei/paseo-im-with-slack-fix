@@ -13,6 +13,7 @@ export interface SlackState {
   activeThreads?: string[];
   dashboardChannelId?: string;
   dashboardMessageTs?: string;
+  dashboardThreadReplyTs?: string;
 }
 
 const stateSchema = z.looseObject({
@@ -21,6 +22,7 @@ const stateSchema = z.looseObject({
   activeThreads: z.array(z.string()).default([]),
   dashboardChannelId: z.string().optional(),
   dashboardMessageTs: z.string().optional(),
+  dashboardThreadReplyTs: z.string().optional(),
 });
 
 function parseState(value: unknown): SlackState {
@@ -31,6 +33,9 @@ function parseState(value: unknown): SlackState {
     activeThreads: parsed.activeThreads.slice(-ACTIVE_THREAD_CAP),
     ...(parsed.dashboardChannelId ? { dashboardChannelId: parsed.dashboardChannelId } : {}),
     ...(parsed.dashboardMessageTs ? { dashboardMessageTs: parsed.dashboardMessageTs } : {}),
+    ...(parsed.dashboardThreadReplyTs
+      ? { dashboardThreadReplyTs: parsed.dashboardThreadReplyTs }
+      : {}),
   };
 }
 
