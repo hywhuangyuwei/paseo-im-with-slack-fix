@@ -142,8 +142,8 @@ test("manager: modelSummary reads latest registry target and provider snapshot",
             provider: "pi",
             label: "Pi",
             models: [
-              { id: "initial-model", label: "Initial", cost: { output: 2.5 } },
-              { id: "updated-model", label: "Updated", cost: { output: 7.5 } },
+              { id: "initial-model", label: "Initial", defaultThinkingOptionId: "medium", cost: { output: 2.5 } },
+              { id: "updated-model", label: "Updated", thinkingOptions: [{ id: "high", label: "High", isDefault: true }], cost: { output: 7.5 } },
             ],
           },
           { provider: "claude", label: "Claude", models: [] },
@@ -153,7 +153,7 @@ test("manager: modelSummary reads latest registry target and provider snapshot",
     agents: {
       ref: (id: string) => ({
         refresh: async () => ({
-          agent: { id, provider: "antigravity", archivedAt: null, runtimeInfo: { model: "gemini-4-hydrogen" } },
+          agent: { id, provider: "antigravity", archivedAt: null, runtimeInfo: { model: "gemini-4-hydrogen", thinkingOptionId: "xhigh" } },
         }),
       }),
     },
@@ -161,33 +161,39 @@ test("manager: modelSummary reads latest registry target and provider snapshot",
 
   const first = await manager.modelSummaryFor(wsConfig.id, wsConfig);
   assert.equal(first.defaultModel, "pi/initial-model");
+  assert.equal(first.defaultThinkingOptionId, "medium");
+  assert.equal(first.thinkingSource, "model");
   assert.equal(first.targetKind, "workspace");
   assert.deepEqual(first.providers, [
     {
       id: "pi",
       label: "Pi",
       models: [
-        { id: "initial-model", label: "Initial", outputPrice: 2.5 },
-        { id: "updated-model", label: "Updated", outputPrice: 7.5 },
+        { id: "initial-model", label: "Initial", defaultThinkingOptionId: "medium", outputPrice: 2.5 },
+        { id: "updated-model", label: "Updated", defaultThinkingOptionId: "high", outputPrice: 7.5 },
       ],
     },
   ]);
 
-  // Simulate !m ... default updating registry after adapter start
+  // Simulate !m ... default + explicit thinkingOptionId
   current = {
     ...wsConfig,
-    target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/updated-model", systemPrompt: "" } },
+    target: { kind: "workspace", workspaceId: "ws-1", profile: { provider: "pi/updated-model", thinkingOptionId: "low", systemPrompt: "" } },
   } as Connection;
   const second = await manager.modelSummaryFor(wsConfig.id, wsConfig);
   assert.equal(second.defaultModel, "pi/updated-model");
+  assert.equal(second.defaultThinkingOptionId, "low");
+  assert.equal(second.thinkingSource, "configured");
 
-  // Agent target reads linked agent model
+  // Agent target reads linked agent model & thinkingOptionId
   current = {
     ...wsConfig,
     target: { kind: "agent", agentId: "agent-1", sharedHistory: false },
   } as Connection;
   const third = await manager.modelSummaryFor(wsConfig.id, wsConfig);
   assert.equal(third.defaultModel, "antigravity/gemini-4-hydrogen");
+  assert.equal(third.defaultThinkingOptionId, "xhigh");
+  assert.equal(third.thinkingSource, "agent");
   assert.equal(third.targetKind, "agent");
 });
 

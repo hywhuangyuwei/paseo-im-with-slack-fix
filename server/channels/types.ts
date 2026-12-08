@@ -15,6 +15,7 @@ import type { ImSettings } from "../../shared/settings.ts";
 export interface AdapterModelChoice {
   id: string;
   label: string;
+  defaultThinkingOptionId?: string;
   outputPrice?: number;
 }
 
@@ -26,6 +27,8 @@ export interface AdapterProviderModels {
 
 export interface AdapterModelSummary {
   defaultModel: string | null;
+  defaultThinkingOptionId?: string | null;
+  thinkingSource?: "configured" | "model" | "agent" | null;
   targetKind: "workspace" | "agent" | null;
   providers: AdapterProviderModels[];
 }

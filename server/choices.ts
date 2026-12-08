@@ -12,6 +12,7 @@ export interface ProviderChoice {
     label: string;
     modes: { id: string; label: string }[];
     thinking: { id: string; label: string }[];
+    defaultThinkingOptionId?: string;
     outputPrice?: number;
   }[];
 }
@@ -83,7 +84,8 @@ export function mapProviderChoices(providerEntries: unknown[]): ProviderChoice[]
         id?: string;
         label?: string;
         modes?: { id?: string; label?: string }[] | null;
-        thinkingOptions?: { id?: string; label?: string }[] | null;
+        thinkingOptions?: { id?: string; label?: string; isDefault?: boolean }[] | null;
+        defaultThinkingOptionId?: unknown;
         cost?: { output?: unknown } | null;
         outputPrice?: unknown;
       };
@@ -95,6 +97,10 @@ export function mapProviderChoices(providerEntries: unknown[]): ProviderChoice[]
       const thinking = (record.thinkingOptions ?? []).flatMap((option) =>
         option.id ? [{ id: option.id, label: option.label ?? option.id }] : [],
       );
+      const defaultThinkingOptionId =
+        typeof record.defaultThinkingOptionId === "string" && record.defaultThinkingOptionId
+          ? record.defaultThinkingOptionId
+          : record.thinkingOptions?.find((option) => option.isDefault && option.id)?.id;
       const outputPrice = validOutputPrice(record.outputPrice ?? record.cost?.output);
       return [
         {
@@ -102,6 +108,7 @@ export function mapProviderChoices(providerEntries: unknown[]): ProviderChoice[]
           label: record.label ?? id,
           modes,
           thinking,
+          ...(defaultThinkingOptionId ? { defaultThinkingOptionId } : {}),
           ...(outputPrice !== undefined ? { outputPrice } : {}),
         },
       ];

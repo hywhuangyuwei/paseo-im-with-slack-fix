@@ -1634,14 +1634,16 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
   };
   harness.ctx.modelSummary = async () => ({
     defaultModel: currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
+    defaultThinkingOptionId: "medium",
+    thinkingSource: "model",
     targetKind: "workspace",
     providers: [
       {
         id: "pi",
         label: "Pi",
         models: [
-          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", outputPrice: 7.5 },
-          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", outputPrice: 15.2 },
+          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", defaultThinkingOptionId: "medium", outputPrice: 7.5 },
+          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", defaultThinkingOptionId: "high", outputPrice: 15.2 },
         ],
       },
     ],
@@ -1718,19 +1720,24 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
     assert.equal(postedCard.body.channel, "C0DASH");
     assert.equal(postedCard.body.thread_ts, undefined);
     const cardJson = JSON.stringify(postedCard.body.blocks);
-    assert.match(cardJson, /支持 Provider/);
-    assert.match(cardJson, /Pi.*\(2\)/);
+    assert.match(cardJson, /"type":"table"/);
+    assert.match(cardJson, /Reasoning Effort/);
+    assert.match(cardJson, /medium/);
+    assert.match(cardJson, /模型默认/);
     assert.match(cardJson, /\$7\.50\/M/);
-    assert.doesNotMatch(cardJson, /MODEL\s+OUTPUT\s+ID/);
+    assert.doesNotMatch(cardJson, /!refresh/);
     const postedBlocks = postedCard.body.blocks as { type: string; elements?: { action_id?: string }[]; text?: { text?: string } }[];
     assert.ok(postedBlocks.length <= 50);
+    assert.ok(postedBlocks.some((b) => b.type === "table"));
     assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_refresh")));
     assert.ok(postedBlocks.some((b) => b.type === "actions" && b.elements?.some((e) => e.action_id === "paseo_dashboard_set_default_model")));
     assert.equal(postedReply.body.channel, "C0DASH");
     assert.equal(postedReply.body.thread_ts, "1700000300.000100");
     const replyJson = JSON.stringify(postedReply.body.blocks);
-    assert.match(replyJson, /MODEL\s+OUTPUT\s+ID/);
+    assert.match(replyJson, /"type":"table"/);
+    assert.match(replyJson, /默认 Reasoning/);
     assert.match(replyJson, /\$15\.20\/M/);
+    assert.match(replyJson, /!refresh/);
     assert.equal(harness.emitted.length, 0);
 
     // 3. 广播 !refresh（无需 @）触发主卡与 thread 回复原位 chat.update
@@ -1816,14 +1823,16 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
   harness.ctx.configSnapshot = () => currentConfig;
   harness.ctx.modelSummary = async () => ({
     defaultModel: currentConfig.target?.kind === "workspace" ? currentConfig.target.profile.provider : null,
+    defaultThinkingOptionId: "high",
+    thinkingSource: "configured",
     targetKind: "workspace",
     providers: [
       {
         id: "pi",
         label: "Pi",
         models: [
-          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", outputPrice: 7.5 },
-          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", outputPrice: 15.2 },
+          { id: "self-google/gemini-4-hydrogen", label: "G4-Hydrogen-GOOGLE", defaultThinkingOptionId: "medium", outputPrice: 7.5 },
+          { id: "nv-infer/gcp/google/gemini-4-argon", label: "G4-Argon-NV", defaultThinkingOptionId: "high", outputPrice: 15.2 },
         ],
       },
     ],
@@ -1913,7 +1922,8 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
     );
     const latestUpdates = calls.filter((c) => c.method === "chat.update").slice(-2);
     assert.match(JSON.stringify(latestUpdates[0]!.body.blocks), /pi\/nv-infer\/gcp\/google\/gemini-4-argon/);
-    assert.match(JSON.stringify(latestUpdates[1]!.body.blocks), /\* G4-Argon-NV/);
+    assert.match(JSON.stringify(latestUpdates[0]!.body.blocks), /已指定/);
+    assert.match(JSON.stringify(latestUpdates[1]!.body.blocks), /⭐ G4-Argon-NV/);
 
     // 主卡被删除（chat.update 返回 message_not_found）→ 自动补发新主卡及新 thread 回复
     simulateMissingOnUpdate = true;

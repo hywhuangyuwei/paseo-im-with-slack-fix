@@ -636,24 +636,48 @@ export class Manager {
         return {
           id: model.id,
           label: model.label,
+          ...(model.defaultThinkingOptionId
+            ? { defaultThinkingOptionId: model.defaultThinkingOptionId }
+            : {}),
           ...(outputPrice !== undefined ? { outputPrice } : {}),
         };
       }),
     }));
     let defaultModel: string | null = null;
+    let defaultThinkingOptionId: string | null = null;
+    let thinkingSource: AdapterModelSummary["thinkingSource"] = null;
     let targetKind: AdapterModelSummary["targetKind"] = null;
     if (current.target?.kind === "workspace") {
       targetKind = "workspace";
       defaultModel = current.target.profile.provider;
+      if (current.target.profile.thinkingOptionId) {
+        defaultThinkingOptionId = current.target.profile.thinkingOptionId;
+        thinkingSource = "configured";
+      }
     } else if (current.target?.kind === "agent") {
       targetKind = "agent";
       const agentSnap = await refreshLinkedAgent(api.agents.ref(current.target.agentId)).catch(() => null);
       if (agentSnap && !agentSnap.agent.archivedAt) {
         const model = agentSnap.agent.runtimeInfo?.model;
         defaultModel = model ? `${agentSnap.agent.provider}/${model}` : agentSnap.agent.provider;
+        const runtimeThinking = agentSnap.agent.runtimeInfo?.thinkingOptionId;
+        if (runtimeThinking) {
+          defaultThinkingOptionId = runtimeThinking;
+          thinkingSource = "agent";
+        }
       }
     }
-    return { defaultModel, targetKind, providers };
+    if (!defaultThinkingOptionId && defaultModel) {
+      for (const provider of providers) {
+        const match = provider.models.find((model) => `${provider.id}/${model.id}` === defaultModel);
+        if (match?.defaultThinkingOptionId) {
+          defaultThinkingOptionId = match.defaultThinkingOptionId;
+          thinkingSource = "model";
+          break;
+        }
+      }
+    }
+    return { defaultModel, defaultThinkingOptionId, thinkingSource, targetKind, providers };
   }
 
   async choices(): Promise<{

@@ -247,14 +247,19 @@ function pushModelOverviewBlocks(
 
 function fallbackModelSummary(config: SlackConnection): AdapterModelSummary {
   if (config.target?.kind === "workspace") {
+    const configuredThinking = config.target.profile.thinkingOptionId ?? null;
     return {
       defaultModel: config.target.profile.provider,
+      defaultThinkingOptionId: configuredThinking,
+      thinkingSource: configuredThinking ? "configured" : null,
       targetKind: "workspace",
       providers: [],
     };
   }
   return {
     defaultModel: null,
+    defaultThinkingOptionId: null,
+    thinkingSource: null,
     targetKind: config.target?.kind ?? null,
     providers: [],
   };
@@ -421,6 +426,98 @@ function buildDashboardPiSelect(
   };
 }
 
+function tableText(
+  text: string,
+  style?: { bold?: boolean; code?: boolean; italic?: boolean },
+): Record<string, unknown> {
+  return {
+    type: "text",
+    text: text.length > 0 ? text : " ",
+    ...(style && (style.bold || style.code || style.italic) ? { style } : {}),
+  };
+}
+
+function tableRichCell(elements: Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    type: "rich_text",
+    elements: [{ type: "rich_text_section", elements }],
+  };
+}
+
+function tableRawCell(text: string): Record<string, unknown> {
+  const cleaned = text.replace(/[\r\n]+/g, " ").trim();
+  return {
+    type: "raw_text",
+    text: cleaned || "-",
+  };
+}
+
+function buildDashboardSummaryTable(summary: AdapterModelSummary): Record<string, unknown> {
+  const defaultMeta = findDefaultModelMeta(summary);
+  const modelHeading =
+    summary.targetKind === "agent"
+      ? "默认模型 (会话)"
+      : summary.targetKind === "workspace"
+        ? "默认模型 (新会话)"
+        : "默认模型";
+  const modelCell = summary.defaultModel
+    ? tableRichCell([
+        ...(defaultMeta.label
+          ? [tableText(`⭐ ${defaultMeta.label}`, { bold: true }), tableText(" ("), tableText(summary.defaultModel, { code: true }), tableText(")")]
+          : [tableText("⭐ "), tableText(summary.defaultModel, { code: true })]),
+      ])
+    : tableRichCell([tableText("尚未配置消息去向", { italic: true })]);
+
+  const reasoningSuffix =
+    summary.thinkingSource === "configured"
+      ? " (已指定)"
+      : summary.thinkingSource === "model"
+        ? " (模型默认)"
+        : summary.thinkingSource === "agent"
+          ? " (会话当前)"
+          : "";
+  const reasoningCell = summary.defaultThinkingOptionId
+    ? tableRichCell([
+        tableText(summary.defaultThinkingOptionId, { code: true }),
+        ...(reasoningSuffix ? [tableText(reasoningSuffix, { italic: true })] : []),
+      ])
+    : tableRawCell("-");
+
+  const priceCell =
+    defaultMeta.outputPrice !== undefined
+      ? tableRichCell([tableText(formatOutputPrice(defaultMeta.outputPrice), { code: true })])
+      : tableRawCell("-");
+
+  const totalModels = summary.providers.reduce((sum, provider) => sum + provider.models.length, 0);
+  let modelsCell: Record<string, unknown>;
+  if (!summary.providers.length) {
+    modelsCell = tableRichCell([tableText("暂无可用模型", { italic: true })]);
+  } else {
+    const elements: Record<string, unknown>[] = [];
+    summary.providers.forEach((provider, index) => {
+      if (index > 0) elements.push(tableText(" · "));
+      elements.push(
+        tableText(provider.label || provider.id, { code: true }),
+        tableText(` (${provider.models.length})`),
+      );
+    });
+    elements.push(tableText(` · 共 ${totalModels} 个`));
+    modelsCell = tableRichCell(elements);
+  }
+
+  return {
+    type: "table",
+    column_settings: [{ is_wrapped: false }, { is_wrapped: true }],
+    rows: [
+      [tableRichCell([tableText("项目", { bold: true })]), tableRichCell([tableText("当前值", { bold: true })])],
+      [tableRawCell(modelHeading), modelCell],
+      [tableRawCell("Reasoning Effort"), reasoningCell],
+      [tableRawCell("输出单价"), priceCell],
+      [tableRawCell("可用模型"), modelsCell],
+    ],
+  };
+}
+
 function buildDashboardMessagePayload(
   connectionName: string,
   teamId: string,
@@ -429,19 +526,9 @@ function buildDashboardMessagePayload(
   canSwitchDefault: boolean,
 ): { text: string; blocks: Record<string, unknown>[] } {
   const safeName = escapeBoldText(connectionName.trim() || "Slack");
-  const { heading, body } = formatDefaultSummary(summary);
-  const statusLine = `🟢 *${safeName}*   \`在线\`   ·   更新于 \`${formatTimeHms(updatedAtMs)}\`${
+  const statusLine = `🟢 *${safeName}*   \`在线\`   ·   \`${formatTimeHms(updatedAtMs)}\`${
     teamId && teamId !== "__pending__" ? `   ·   工作区 \`${escapeInlineCode(teamId)}\`` : ""
   }`;
-  const totalModels = summary.providers.reduce((sum, provider) => sum + provider.models.length, 0);
-  const providersSummary = summary.providers.length
-    ? `${summary.providers
-        .map(
-          (provider) =>
-            `\`${escapeInlineCode(provider.label || provider.id)}\` (${provider.models.length})`,
-        )
-        .join("  ·  ")}  ·  共 *${totalModels}* 个模型`
-    : "_暂无可用模型_";
 
   const actionElements: Record<string, unknown>[] = [
     {
@@ -459,25 +546,20 @@ function buildDashboardMessagePayload(
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `${statusLine}\n${heading}：${body}\n*支持 Provider*：${providersSummary}`,
+        text: statusLine,
       },
     },
+    buildDashboardSummaryTable(summary),
     { type: "actions", elements: actionElements },
-    {
-      type: "context",
-      elements: [
-        {
-          type: "mrkdwn",
-          text: "💡 `!refresh` 广播刷新全部卡片  ·  全量模型与输出价格见下方 Thread 回复",
-        },
-      ],
-    },
     { type: "divider" },
   ];
 
   const fallbackText = `${connectionName.trim() || "Slack"} · ${summary.defaultModel ?? "未配置默认模型"}`;
   return { text: fallbackText, blocks };
 }
+
+const MAX_TABLE_ROWS = 100;
+const MAX_TABLE_CHARS = 9_200;
 
 function buildDashboardThreadReplyPayload(
   connectionName: string,
@@ -486,17 +568,106 @@ function buildDashboardThreadReplyPayload(
 ): { text: string; blocks: Record<string, unknown>[] } {
   const safeName = escapeBoldText(connectionName.trim() || "Slack");
   const totalModels = summary.providers.reduce((sum, provider) => sum + provider.models.length, 0);
-  const blocks: Record<string, unknown>[] = [];
-  pushModelOverviewBlocks(blocks, summary, MAX_MESSAGE_BLOCKS);
+  const blocks: Record<string, unknown>[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*${safeName} · 可用模型全量列表*（${summary.providers.length} 个 Provider · 共 ${totalModels} 个模型）`,
+      },
+    },
+  ];
+
+  let truncated = false;
+  if (!summary.providers.length) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: "_暂无可用模型_" },
+    });
+  } else {
+    const headerRow = [
+      tableRichCell([tableText("Provider", { bold: true })]),
+      tableRichCell([tableText("模型", { bold: true })]),
+      tableRichCell([tableText("默认 Reasoning", { bold: true })]),
+      tableRichCell([tableText("输出价", { bold: true })]),
+      tableRichCell([tableText("模型 ID", { bold: true })]),
+    ];
+    const rows: Record<string, unknown>[][] = [headerRow];
+    let charCount = "Provider模型默认 Reasoning输出价模型 ID".length;
+
+    outer: for (const provider of summary.providers) {
+      for (const model of provider.models) {
+        if (rows.length >= MAX_TABLE_ROWS) {
+          truncated = true;
+          break outer;
+        }
+        const spec = `${provider.id}/${model.id}`;
+        const isDefault = summary.defaultModel === spec;
+        const name = (model.label || model.id).replace(/[\r\n]+/g, " ").trim() || model.id;
+        const displayName = isDefault ? `⭐ ${name}` : name;
+        const reasoning = model.defaultThinkingOptionId ?? "-";
+        const price = formatOutputPrice(model.outputPrice);
+        const rowChars =
+          provider.id.length + displayName.length + reasoning.length + price.length + model.id.length;
+        if (charCount + rowChars > MAX_TABLE_CHARS && rows.length > 1) {
+          truncated = true;
+          break outer;
+        }
+        charCount += rowChars;
+        rows.push([
+          tableRichCell([tableText(provider.id, { code: true })]),
+          isDefault
+            ? tableRichCell([tableText(displayName, { bold: true })])
+            : tableRawCell(displayName),
+          model.defaultThinkingOptionId
+            ? tableRichCell([tableText(reasoning, { code: true })])
+            : tableRawCell("-"),
+          model.outputPrice !== undefined
+            ? tableRichCell([tableText(price, { code: true })])
+            : tableRawCell("-"),
+          tableRichCell([tableText(model.id, { code: true })]),
+        ]);
+      }
+    }
+
+    blocks.push({
+      type: "table",
+      column_settings: [
+        { is_wrapped: false },
+        { is_wrapped: true },
+        { is_wrapped: false },
+        { align: "right", is_wrapped: false },
+        { is_wrapped: true },
+      ],
+      rows,
+    });
+  }
+
+  if (truncated) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: "_模型数量超过单表上限，已截断部分展示。_" }],
+    });
+  }
+
   blocks.push({
     type: "context",
     elements: [
       {
         type: "mrkdwn",
-        text: `*${safeName}*  ·  共 ${summary.providers.length} 个 Provider · ${totalModels} 个模型  ·  更新于 \`${formatTimeHms(updatedAtMs)}\`  ·  输出价格单位：USD / 1M tokens`,
+        text: "💡 频道发 `!refresh` 广播刷新全部卡片  ·  点击主卡按钮刷新当前卡片",
+      },
+      {
+        type: "mrkdwn",
+        text: "💬 对话中发 `!m` 查当前模型  ·  `!m 关键词` 切换  ·  `!m 关键词 default` 设为默认",
+      },
+      {
+        type: "mrkdwn",
+        text: `⚙️ \`@机器人 !dashboard bind\` / \`unbind\` 绑定或解绑  ·  输出价格单位：USD / 1M tokens  ·  更新于 \`${formatTimeHms(updatedAtMs)}\``,
       },
     ],
   });
+
   return {
     text: `${connectionName.trim() || "Slack"} 可用模型全量列表（${totalModels}）`,
     blocks,
