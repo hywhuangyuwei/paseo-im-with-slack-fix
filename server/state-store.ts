@@ -45,6 +45,8 @@ export const jobSchema = z
       applied: z.boolean(),
       notified: z.boolean(),
     }).strict().optional(),
+    // Optional for old job literals/state files; marks a /slack handoff observer.
+    handoff: z.boolean().optional(),
     dispatch: z.enum(["sending", "sent"]).nullable().default(null),
     after: z
       .object({ epoch: z.string().max(128), seq: z.number().int() })

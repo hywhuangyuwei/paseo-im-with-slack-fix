@@ -80,6 +80,10 @@ export interface ChannelAdapter {
   remembersOwnMessages?: boolean;
   isOwnMessage?(messageId: string): boolean;
   rememberOwnMessage?(messageId: string): void;
+  /** Open or resolve a direct-message chat with a user for proactive handoff. */
+  openDirectChat?(userId: string): Promise<string>;
+  /** Mark a channel/thread as bot-active so replies without @mention still trigger. */
+  rememberThread?(chatId: string, threadId: string): void;
   /** Refresh the channel's status dashboard card when configured. */
   refreshDashboard?(): Promise<void>;
 }

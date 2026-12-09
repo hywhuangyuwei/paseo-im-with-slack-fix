@@ -142,3 +142,25 @@ export const testRpc = defineRpc({
   input: connectionId,
   output: z.object({ ok: z.boolean(), detail: z.string().nullable() }).strict(),
 });
+
+export const handoffRpc = defineRpc({
+  name: "im.handoff",
+  input: z
+    .object({
+      agentId: z.string().min(1).max(256),
+      connectionQuery: z.string().trim().max(80).optional(),
+      forceNew: z.boolean().default(false),
+    })
+    .strict(),
+  output: z
+    .object({
+      connectionId: z.uuid(),
+      connectionName: z.string(),
+      conversationKey: z.string(),
+      chatId: z.string(),
+      threadId: z.string(),
+      reused: z.boolean(),
+      watchingActiveTurn: z.boolean(),
+    })
+    .strict(),
+});

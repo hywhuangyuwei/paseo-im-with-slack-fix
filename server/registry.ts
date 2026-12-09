@@ -1,4 +1,4 @@
-import type { Connection } from "../shared/config.ts";
+import type { Connection, Target } from "../shared/config.ts";
 import { maxConnections, profileSchema, registryDocumentSchema } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { atomicWrite, readJson, WriteChain } from "./files.ts";
@@ -55,6 +55,59 @@ export class Registry {
 
   replace(next: Connection): Promise<Connection> {
     return this.edit(next.id, next.revision, () => next);
+  }
+
+  async bindConversation(
+    id: string,
+    conversationKey: string,
+    target: Target,
+    replaceSameAgent = false,
+  ): Promise<Connection> {
+    return this.chain.run(async () => {
+      const index = this.document.connections.findIndex((entry) => entry.id === id);
+      if (index < 0) throw new UserFacingError("连接不存在。");
+      const current = this.document.connections[index]!;
+      const bindings: Record<string, Target> = {};
+      for (const [key, entry] of Object.entries(current.bindings)) {
+        if (
+          replaceSameAgent &&
+          target.kind === "agent" &&
+          entry.kind === "agent" &&
+          entry.agentId === target.agentId &&
+          !entry.sharedHistory &&
+          key !== conversationKey
+        ) {
+          continue;
+        }
+        bindings[key] = entry;
+      }
+      bindings[conversationKey] = target;
+      const updated = { ...current, bindings, revision: current.revision + 1 } as Connection;
+      const connections = this.document.connections.slice();
+      connections[index] = updated;
+      const document = { ...this.document, connections };
+      await atomicWrite(this.path, document);
+      this.document = document;
+      return updated;
+    });
+  }
+
+  async unbindConversation(id: string, conversationKey: string): Promise<boolean> {
+    return this.chain.run(async () => {
+      const index = this.document.connections.findIndex((entry) => entry.id === id);
+      if (index < 0) return false;
+      const current = this.document.connections[index]!;
+      if (!(conversationKey in current.bindings)) return false;
+      const bindings = { ...current.bindings };
+      delete bindings[conversationKey];
+      const updated = { ...current, bindings, revision: current.revision + 1 } as Connection;
+      const connections = this.document.connections.slice();
+      connections[index] = updated;
+      const document = { ...this.document, connections };
+      await atomicWrite(this.path, document);
+      this.document = document;
+      return true;
+    });
   }
 
   setDefaultPiModel(id: string, revision: number, senderId: string, modelId: string): Promise<Connection> {

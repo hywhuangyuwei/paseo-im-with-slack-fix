@@ -1936,3 +1936,65 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
     harness.cleanup();
   }
 });
+
+test("openDirectChat 与 rememberThread：支持主动打开 DM 并标记 thread 免 @ 触发", async () => {
+  const harness = makeHarness();
+  const socket = new FakeSocket();
+  const fallback = defaultRestHandler();
+  const { calls, rest } = fakeRest((call, index) => {
+    if (call.method === "conversations.open") {
+      return { ok: true, channel: { id: "D_OPENED_01" } };
+    }
+    if (call.method === "chat.postMessage") {
+      return { ok: true, ts: "1700000500.000100" };
+    }
+    if (call.method === "conversations.history") {
+      return { ok: true, messages: [{ ts: "1700000500.000100", user: BOT_USER_ID, text: "接管卡片" }] };
+    }
+    return fallback(call, index);
+  });
+  let adapter: SlackAdapter | undefined;
+  try {
+    adapter = createAdapter(harness.ctx, {
+      rest,
+      openSocket: () => socket,
+      downloadFile: async () => "",
+      uploadBytes: async () => ({ status: 200 }),
+    });
+    await startWithSocket(adapter, socket);
+
+    const chatId = await adapter.openDirectChat("U_HUMAN_99");
+    assert.equal(chatId, "D_OPENED_01");
+    const openCall = calls.find((c) => c.method === "conversations.open");
+    assert.deepEqual(openCall?.body, { users: "U_HUMAN_99" });
+
+    const sent = await adapter.sendText({ chatId, text: "🔗 已接管对话" });
+    assert.equal(sent.messageId, "1700000500.000100");
+    adapter.rememberThread("C0CHANNEL", "1700000500.000100");
+
+    socket.emitJson({
+      type: "events_api",
+      envelope_id: "env-handoff-reply",
+      payload: {
+        type: "event_callback",
+        event_id: "EvHandoff1",
+        event: {
+          type: "message",
+          channel: "C0CHANNEL",
+          channel_type: "channel",
+          user: "U_HUMAN_99",
+          text: "不用 @ 也能续聊",
+          ts: "1700000505.000200",
+          thread_ts: "1700000500.000100",
+        },
+      },
+    });
+    await waitFor(() => harness.emitted.length === 1);
+    const msg = harness.emitted[0] as { threadId?: string; trigger: { replyToBot: boolean } };
+    assert.equal(msg.threadId, "1700000500.000100");
+    assert.equal(msg.trigger.replyToBot, true);
+  } finally {
+    await adapter?.stop();
+    harness.cleanup();
+  }
+});

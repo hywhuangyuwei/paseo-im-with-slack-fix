@@ -6,6 +6,7 @@ import {
   choicesRpc,
   connectRpc,
   disconnectRpc,
+  handoffRpc,
   listRpc,
   pairingPollRpc,
   pairingStartRpc,
@@ -42,6 +43,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(pairingStartRpc, ({ channel, connectionId }) => manager.pairingStart(channel, connectionId));
   server.handle(pairingPollRpc, ({ attemptId }) => manager.pairingPoll(attemptId));
   server.handle(testRpc, ({ id }) => manager.test(id));
+  server.handle(handoffRpc, (input) => manager.handoff(input));
   const removePermissionHook = server.addHook("agent.permission.after", async ({ agent, requestId }) => {
     await manager.onPermissionResolved(agent.id, requestId).catch(() => {});
   });

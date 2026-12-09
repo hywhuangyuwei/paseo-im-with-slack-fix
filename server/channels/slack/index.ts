@@ -1404,6 +1404,34 @@ export class SlackAdapter implements ChannelAdapter {
     }
   }
 
+  async openDirectChat(userId: string): Promise<string> {
+    let result: SlackRestResponse;
+    try {
+      result = await this.#deps.rest("conversations.open", { users: userId });
+    } catch (error) {
+      if (error instanceof SlackApiError && error.providerCode === "missing_scope") {
+        throw new UserFacingError(
+          "Slack 缺少主动发起私聊权限（im:write scope），请在 Slack App 后台补充权限并重新安装应用后重试。",
+          { cause: error },
+        );
+      }
+      throw this.#sendError(error);
+    }
+    const channel = result.channel;
+    const channelId =
+      channel && typeof channel === "object" && "id" in channel
+        ? asText((channel as { id?: unknown }).id)
+        : undefined;
+    if (!channelId) {
+      throw new UserFacingError("Slack 未返回私聊频道 ID，无法发送接管消息。");
+    }
+    return channelId;
+  }
+
+  rememberThread(chatId: string, threadId: string): void {
+    this.#rememberThread(chatId, threadId);
+  }
+
   async sendText(outbound: OutboundText): Promise<SendResult> {
     const threadTs = outbound.threadId ?? outbound.replyToId;
     const source = outbound.text ?? "";

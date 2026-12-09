@@ -32,6 +32,7 @@ import {
 } from "./model-command.ts";
 import type { Job, StateStore } from "./state-store.ts";
 import { advanceFollowup } from "./followup.ts";
+import { parseDetachCommand } from "./handoff.ts";
 import { collectStagedReplies, type StageEntry } from "./staged-replies.ts";
 
 const maxInputChars = 12_000;
@@ -47,6 +48,7 @@ export interface BridgeDeps {
   daemon: () => Promise<PaseoApi>;
   setAgentModel?: (agentId: string, modelId: string) => Promise<void>;
   setDefaultPiModel?: (revision: number, senderId: string, modelId: string) => Promise<void>;
+  unbindConversation?: (conversationKey: string) => Promise<boolean>;
   settings: () => Promise<ImSettings>;
   deferred: { track(jobId: string): void; resolve(jobId: string): void };
   followups?: { track(jobId: string): void };
@@ -74,6 +76,7 @@ function supersedesFollowup(entry: Job, conversationKey: string): boolean {
 export class Bridge {
   private readonly deps: BridgeDeps;
   private readonly router: Router;
+  private readonly handoffAborts = new Map<string, AbortController>();
 
   constructor(deps: BridgeDeps, router: Router) {
     this.deps = deps;
@@ -96,6 +99,19 @@ export class Bridge {
       if (message.kind === "dm" && message.trigger.command) {
         await this.deps.adapter().sendText({ chatId: message.chatId, text: deniedHint(config.policy) }).catch(() => {});
       }
+      return;
+    }
+
+    if (parseDetachCommand(message.text)) {
+      const convKey = keyOf(message);
+      await state.mutate((draft) => {
+        draft.seenMessageIds = [...draft.seenMessageIds.slice(-999), message.messageId];
+      });
+      this.deps.queue.run(
+        `detach:${convKey}`,
+        () => this.detachConversation(message),
+        this.deps.signal,
+      );
       return;
     }
 
@@ -250,8 +266,8 @@ export class Bridge {
     const adapter = this.deps.adapter();
     const job = state.job(jobId);
     if (adapter.channel !== "slack" || adapter.capabilities.progress !== "edit" || !job?.after
-      || !job.agentId || job.dispatch !== "sent" || job.questionReply || job.stagedReplies?.uncertain
-      || job.stagedReplies?.sending) return false;
+      || !job.agentId || job.dispatch !== "sent" || job.questionReply || job.handoff
+      || job.stagedReplies?.uncertain || job.stagedReplies?.sending) return false;
     const agent = (await this.deps.daemon()).agents.ref(job.agentId);
     let cursor = { ...job.after };
     const rows = new Map<number, StageEntry>();
@@ -332,10 +348,15 @@ export class Bridge {
     return "正在思考…";
   }
 
-  private async answerWithTimeout(job: Job, sink: ProgressSink, budgetMs: number): Promise<string> {
+  private async answerWithTimeout(
+    job: Job,
+    sink: ProgressSink,
+    budgetMs: number,
+    signal: AbortSignal = this.deps.signal,
+  ): Promise<string> {
     const timeout = Promise.withResolvers<never>();
     const timer = setTimeout(() => timeout.reject(new DeferredTimeoutError()), budgetMs);
-    const wait = this.answer(job, sink);
+    const wait = this.answer(job, sink, signal);
     if (parseModelCommand(job.text)) {
       // A command can time out while queued behind an external turn. Its own
       // result (including command-only receipts/errors) must survive for the
@@ -343,7 +364,7 @@ export class Bridge {
       void wait.then(
         (answer) => this.deps.state.updateJob(job.messageId, { answer }),
         (error) => {
-          if (!this.deps.signal.aborted) this.deps.state.updateJob(job.messageId, { answer: userMessage(error) });
+          if (!signal.aborted) this.deps.state.updateJob(job.messageId, { answer: userMessage(error) });
         },
       );
     }
@@ -360,7 +381,104 @@ export class Bridge {
     }
   }
 
-  private async deliver(jobId: string): Promise<void> {
+  private async detachConversation(message: NormalizedMessage): Promise<void> {
+    const config = this.deps.config();
+    if (config.policy.operators.length > 0 && !config.policy.operators.includes(message.senderId)) {
+      await this.deps
+        .adapter()
+        .sendText({
+          chatId: message.chatId,
+          threadId: message.threadId,
+          text: "只有本 IM 连接的操作员（operator）可以执行 !detach。",
+        })
+        .catch(() => {});
+      return;
+    }
+    const convKey = keyOf(message);
+    this.handoffAborts.get(convKey)?.abort(new Error("已解除接管"));
+    this.handoffAborts.delete(convKey);
+    const hadBinding = Boolean(config.bindings[convKey]);
+    const hadConversation = Boolean(this.deps.state.get().conversations[convKey]?.agentId);
+    if (hadBinding && this.deps.unbindConversation) {
+      await this.deps.unbindConversation(convKey);
+    }
+    await this.deps.state.mutate((draft) => {
+      delete draft.conversations[convKey];
+      for (const job of Object.values(draft.jobs)) {
+        if (job.conversationKey !== convKey) continue;
+        if (job.followup) job.followup = null;
+        if (job.handoff && job.delivery === null) job.failure = "已解除接管";
+      }
+    });
+    const reply =
+      hadBinding || hadConversation
+        ? "✅ 已解除当前 thread 与 Paseo 对话的接管绑定。之后在此 thread 发送新消息将按连接默认配置处理。"
+        : "当前 thread 未绑定任何 Paseo 对话。";
+    const sent = await this.deps
+      .adapter()
+      .sendText({ chatId: message.chatId, threadId: message.threadId, text: reply })
+      .catch(() => null);
+    if (sent?.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
+  }
+
+  /** Watch a turn that was already running when `/slack` handoff occurred and
+   * deliver its final reply into the new Slack thread without starting followup. */
+  async observeHandoffTurn(params: {
+    messageId: string;
+    conversationKey: string;
+    chatId: string;
+    threadId: string;
+    agentId: string;
+    after: { epoch: string; seq: number };
+  }): Promise<void> {
+    const { state } = this.deps;
+    await state.mutate((draft) => {
+      if (draft.jobs[params.messageId]) return;
+      const now = Date.now();
+      draft.jobs[params.messageId] = {
+        messageId: params.messageId,
+        conversationKey: params.conversationKey,
+        chatId: params.chatId,
+        threadId: params.threadId,
+        senderId: "paseo-handoff",
+        text: null,
+        routeKey: params.conversationKey,
+        agentId: params.agentId,
+        handoff: true,
+        dispatch: "sent",
+        after: params.after,
+        answer: null,
+        delivery: null,
+        followup: null,
+        progressMessageId: null,
+        question: null,
+        questionReply: null,
+        failure: null,
+        deadlineAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(this.deps.signal.reason);
+    if (this.deps.signal.aborted) controller.abort(this.deps.signal.reason);
+    else this.deps.signal.addEventListener("abort", onParentAbort, { once: true });
+    this.handoffAborts.set(params.conversationKey, controller);
+    try {
+      await this.deps.queue.run(
+        `conversation:${params.conversationKey}`,
+        (queueSignal) => this.deliver(params.messageId, queueSignal),
+        controller.signal,
+      );
+    } finally {
+      this.deps.signal.removeEventListener("abort", onParentAbort);
+      if (this.handoffAborts.get(params.conversationKey) === controller) {
+        this.handoffAborts.delete(params.conversationKey);
+      }
+    }
+  }
+
+  private async deliver(jobId: string, signal: AbortSignal = this.deps.signal): Promise<void> {
     const { state, adapter: readAdapter } = this.deps;
     let job = state.job(jobId);
     if (!job || job.delivery === "done") return;
@@ -382,7 +500,7 @@ export class Bridge {
     const timer = setInterval(() => {
       // Serialize the ENTIRE read/rotate/refresh cycle, not just chat.update.
       // Slow timeline/API calls skip ticks instead of building a backlog.
-      if (refreshing || this.deps.signal.aborted) return;
+      if (refreshing || signal.aborted) return;
       refreshing = this.refreshProgress(jobId, sink, elapsed()).catch(() => {}).finally(() => { refreshing = null; });
     }, progressIntervalMs);
     try {
@@ -391,14 +509,18 @@ export class Bridge {
       }
       const settings = await this.deps.settings();
       const budgetMs = Math.max(60_000, settings.deferTimeoutMinutes * 60_000);
-      const answer = await this.answerWithTimeout(job, sink, budgetMs);
+      const answer = await this.answerWithTimeout(job, sink, budgetMs, signal);
       clearInterval(timer);
       await refreshing;
-      await this.finishAnswer(job, answer, sink);
+      await this.finishAnswer(job, answer, sink, signal);
     } catch (error) {
       clearInterval(timer);
       await refreshing;
       if (this.deps.signal.aborted) return;
+      if (signal.aborted) {
+        await sink.abandon().catch(() => {});
+        return;
+      }
       await sink.abandon().catch(() => {});
       const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
       this.deps.log("error", `投递失败（${jobId}）：${raw}`);
@@ -489,10 +611,15 @@ export class Bridge {
   /** Normal and deferred Slack completion share stage catch-up/dedup and
    * finalization. Deferred completion starts a fresh trailing placeholder so
    * the result stays AFTER the already-sent timeout notice. */
-  private async finishAnswer(job: Job, answer: string, sink: ProgressSink): Promise<void> {
+  private async finishAnswer(
+    job: Job,
+    answer: string,
+    sink: ProgressSink,
+    signal: AbortSignal = this.deps.signal,
+  ): Promise<void> {
     const elapsed = () => Math.max(1, Math.round((Date.now() - job.createdAt) / 1000));
     const duplicate = await this.preserveStages(job.messageId, sink, elapsed(), answer).catch(() => false);
-    this.deps.signal.throwIfAborted();
+    signal.throwIfAborted();
     const text = duplicate ? `✅ 已完成 · ${elapsed()}s` : answer;
     const adapter = this.deps.adapter();
     const chunks = splitChunks(text, adapter.capabilities.maxChunkChars);
@@ -542,7 +669,7 @@ export class Bridge {
   private async completeDelivery(jobId: string, answer: string): Promise<void> {
     const { state, followups } = this.deps;
     const current = state.job(jobId);
-    const tracksFollowup = Boolean(followups && current && current.after && current.dispatch === "sent" && !current.questionReply);
+    const tracksFollowup = Boolean(followups && current && current.after && current.dispatch === "sent" && !current.questionReply && !current.handoff);
     const pendingTasks = tracksFollowup && current ? await this.collectInheritedTasks(current) : [];
     await state.mutate((draft) => {
       const entry = draft.jobs[jobId];
@@ -771,7 +898,7 @@ export class Bridge {
     return `✅ 本 IM 连接新会话的默认模型已设为：pi/${model.id}（已有会话不变）`;
   }
 
-  private async answer(job: Job, sink: ProgressSink): Promise<string> {
+  private async answer(job: Job, sink: ProgressSink, signal: AbortSignal = this.deps.signal): Promise<string> {
     const command = parseModelCommand(job.text);
     if (command && job.answer) return job.answer;
     if (command?.setDefault) return this.setDefaultModel(job, command.query, command.body);
@@ -856,7 +983,7 @@ export class Bridge {
         throw new UserFacingError("回答未能确认送达，请在 Paseo 中检查该聊天。");
       }
       if (job.questionReply.followUpAfter) {
-        await waitForAnswerTurn(api.agents.ref(job.agentId!), job.questionReply.followUpAfter, this.deps.signal);
+        await waitForAnswerTurn(api.agents.ref(job.agentId!), job.questionReply.followUpAfter, signal);
       }
     }
     return this.deps.queue.run(`agent:${job.agentId}`, async () => {
@@ -889,7 +1016,7 @@ export class Bridge {
           }
         }
         if (snapshot.agent.activeTurn) {
-          const priorTurn = await waitForTask(agent, this.deps.signal);
+          const priorTurn = await waitForTask(agent, signal);
           if (command && priorTurn.status !== "idle") {
             throw new UserFacingError("当前任务尚未正常结束（可能等待权限/回答），请先在 Paseo 中处理，再重新发送 !m。模型未修改，正文未发送。");
           }
@@ -949,7 +1076,7 @@ export class Bridge {
       }
       await this.startProgress(job.messageId, sink);
       const prior = new Set(this.pendingQuestionIds(job.agentId!));
-      const result = await waitForTask(agent, this.deps.signal, async (question) => {
+      const result = await waitForTask(agent, signal, async (question) => {
         prior.add(question.requestId);
         await this.notifyQuestion(job, api, question);
       }, prior);
@@ -966,7 +1093,7 @@ export class Bridge {
         throw new UserFacingError(detail ? `任务执行失败：${detail.slice(0, 500)}` : "任务执行失败，请在 Paseo 中查看详情。");
       }
       throw new UserFacingError("任务未能完成，请在 Paseo 中查看详情。");
-    });
+    }, signal);
   }
 
   private async timelineAfter(agent: ReturnType<PaseoApi["agents"]["ref"]>): Promise<{ epoch: string; seq: number }> {

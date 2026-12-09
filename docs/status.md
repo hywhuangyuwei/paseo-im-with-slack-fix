@@ -85,6 +85,13 @@
 - 验证：修改前新增 `edit`/`stream` 进度模式回归复现首条消息被覆写为模型回复；修复后双侧 `npm run typecheck`、默认 `npm test` 131/131（模型定向 36/36）、`check:package`、`check:runtime`、脱敏与文档链接守卫及 `git diff --check` 全绿。用户授权 reload/push 后执行 `paseo plugin reload paseo-im --json` 热重载成功（`enabled=true`、`status=running`），`verify-plugin.mjs` 确认 `im.list=12`、Pi choices 可用、Slack `running/ready=true`、`lastError=null`、`im.test=true`；`verify-live.mjs` 独立 Pi 验收通过并归档 3 个自建验收 agent。详情见 gotchas §13 与 `docs/webui-acceptance.md`。
 - Agent participation: autonomous (deployment/push authorized by user); model: `nv-infer/gcp/google/gemini-4-argon`。
 
+### Paseo 对话移交 Slack 接管（`/slack` 与 `!detach`，2026-12-09）
+
+- 新增 Paseo UI 会话内 `/slack` 斜杠命令（[index.client.tsx](../index.client.tsx)、[shared/handoff.ts](../shared/handoff.ts)）与 `im.handoff` RPC（[shared/contracts.ts](../shared/contracts.ts)），支持将任意 workspace / `cwd` 的非 Slack Paseo 对话移交已启用的 Slack 连接（默认向 `policy.operators[0]` 发起 DM，支持 `/slack new` 强制新开 thread 与 `/slack <连接名>` 指定连接）。
+- [server/handoff.ts](../server/handoff.ts) 从时间线尾部过滤工具/思考/压缩条目并聚合分片消息，提取最近 3 条 `user_message` / `assistant_message`，以 `👤` / `🤖` 前缀展示首部 90 字符的接管卡片；[SlackAdapter](../server/channels/slack/index.ts) 新增 `openDirectChat`（需 `im:write` scope）与 `rememberThread`。
+- [Manager.handoff](../server/manager.ts) 持久化写入 `Registry.bindings`（递增 `revision`）并同步更新运行态 `StateStore.conversations`；若触发时原对话 `activeTurn` 正在运行，通过 [Bridge.observeHandoffTurn](../server/bridge.ts) 等待本轮结束并将结果发往该 Slack thread（不注册 `followup`），之后维持“Paseo 侧静默、Slack 侧续聊”的既有边界；Slack thread 内支持 `!detach` 立即中止观测并解除绑定。
+- 验证：新增 [tests/handoff.test.ts](../tests/handoff.test.ts) 与 Slack `openDirectChat` / `rememberThread` 单测，加入默认 `npm test`。
+
 ### Pi 扩展版 `!m` 与统一精简切换提示（`feat/pi-model-command` 分支）
 
 - 新增 `server/pi-model-extension.ts`（并在 `package.json` 声明 `pi.extensions`），通过 `pi.on("input")` 拦截首行 `!m`，使非 IM 的 Paseo / Pi 会话同样支持裸 `!m` 查询、`!m 关键词` 纯切换及 `!m 关键词\n正文` 当轮切换。

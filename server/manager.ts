@@ -23,6 +23,7 @@ import { StateStore } from "./state-store.ts";
 import { CHANNEL_DEFINITIONS } from "./channels/registry.ts";
 import { mapProviderChoices, readPiOutputPrices } from "./choices.ts";
 import { listUnarchivedAgents } from "./agent-directory.ts";
+import { extractRecentContext, formatSlackHandoffCard, parseSlackThreadKey } from "./handoff.ts";
 import { connectionRoot, dataRoot } from "./paths.ts";
 
 export interface ConnectInput {
@@ -425,6 +426,7 @@ export class Manager {
           await this.registry.setDefaultPiModel(connection.id, revision, senderId, modelId);
           void this.active.get(connection.id)?.adapter.refreshDashboard?.().catch(() => {});
         },
+        unbindConversation: (conversationKey) => this.registry.unbindConversation(connection.id, conversationKey),
         settings: () => this.settings(),
         deferred: { track: (id) => this.deferred.track(id), resolve: (id) => this.deferred.resolve(id) },
         followups: { track: (id) => followups.track(id) },
@@ -706,6 +708,200 @@ export class Manager {
         return { id: workspace.id, name: workspace.name ?? workspace.id };
       }),
       providers: mappedProviders,
+    };
+  }
+
+  private resolveSlackHandoffConnection(query?: string): Connection {
+    const slackConnections = this.registry
+      .list()
+      .filter((entry) => entry.channel === "slack" && entry.enabled);
+    if (!slackConnections.length) {
+      throw new UserFacingError("没有已启用的 Slack 连接，请先在 Paseo → IM 中添加并启用 Slack。");
+    }
+    if (query) {
+      const lower = query.toLowerCase();
+      const exact = slackConnections.filter(
+        (entry) => entry.id === query || entry.name.toLowerCase() === lower,
+      );
+      if (exact.length === 1) return exact[0]!;
+      const partial = slackConnections.filter((entry) => entry.name.toLowerCase().includes(lower));
+      if (partial.length === 1) return partial[0]!;
+      if (partial.length > 1) {
+        const names = partial.map((entry) => entry.name).join("、");
+        throw new UserFacingError(`「${query}」匹配到多个 Slack 连接（${names}），请指定更准确的名称。`);
+      }
+      throw new UserFacingError(`没有找到名称匹配「${query}」的已启用 Slack 连接。`);
+    }
+    if (slackConnections.length === 1) return slackConnections[0]!;
+    const readyOnes = slackConnections.filter((entry) => this.ready.has(entry.id));
+    if (readyOnes.length === 1) return readyOnes[0]!;
+    const names = slackConnections.map((entry) => entry.name).join("、");
+    throw new UserFacingError(`存在多个已启用的 Slack 连接（${names}），请使用 /slack <连接名> 指定。`);
+  }
+
+  async handoff(input: {
+    agentId: string;
+    connectionQuery?: string;
+    forceNew?: boolean;
+  }): Promise<{
+    connectionId: string;
+    connectionName: string;
+    conversationKey: string;
+    chatId: string;
+    threadId: string;
+    reused: boolean;
+    watchingActiveTurn: boolean;
+  }> {
+    const conn = this.resolveSlackHandoffConnection(input.connectionQuery);
+    const entry = this.active.get(conn.id);
+    if (!entry || !this.ready.has(conn.id)) {
+      throw new UserFacingError(`Slack 连接「${conn.name}」尚未就绪，请稍后重试或检查连接状态。`);
+    }
+    const operatorId = conn.policy.operators.find((id) => id.trim().length > 0)?.trim();
+    if (!operatorId) {
+      throw new UserFacingError(
+        "当前 Slack 连接未配置操作员用户 ID（policy.operators），无法发起私聊。请在 Paseo → IM 的访问策略中添加你的 Slack User ID。",
+      );
+    }
+
+    const api = await this.daemon();
+    const agent = api.agents.ref(input.agentId);
+    const snapshot = await refreshLinkedAgent(agent);
+    if (!snapshot || snapshot.agent.archivedAt || snapshot.agent.status === "closed") {
+      throw new UserFacingError("目标 Paseo 对话已归档或不可用，无法移交 Slack 接管。");
+    }
+
+    if (!input.forceNew) {
+      const existingBinding = Object.entries(conn.bindings).find(
+        ([key, target]) => target.kind === "agent" && target.agentId === input.agentId && parseSlackThreadKey(key) !== null,
+      )?.[0];
+      const existingConv = existingBinding
+        ?? Object.entries(entry.state.get().conversations).find(
+          ([key, conv]) => conv.agentId === input.agentId && parseSlackThreadKey(key) !== null,
+        )?.[0];
+      const parsed = existingConv ? parseSlackThreadKey(existingConv) : null;
+      if (existingConv && parsed) {
+        await entry.state.mutate((draft) => {
+          draft.conversations[existingConv] = {
+            title: snapshot.agent.title ?? null,
+            agentId: input.agentId,
+            workspaceId: snapshot.agent.workspaceId ?? null,
+            updatedAt: Date.now(),
+          };
+        });
+        entry.adapter.rememberThread?.(parsed.chatId, parsed.threadId);
+        const notice = await entry.adapter.sendText({
+          chatId: parsed.chatId,
+          threadId: parsed.threadId,
+          text: "🔗 已在 Paseo 再次触发 `/slack`，继续使用此 thread 进行后续对话。",
+        });
+        if (notice.messageId) entry.adapter.rememberOwnMessage?.(notice.messageId);
+        const alreadyWatching = Object.values(entry.state.get().jobs).some(
+          (job) => job.conversationKey === existingConv && job.delivery === null && job.failure === null,
+        );
+        const watchingActiveTurn = Boolean(snapshot.agent.activeTurn);
+        if (watchingActiveTurn && !alreadyWatching) {
+          const tail = await agent.timeline.refetch({ direction: "tail", limit: 1 });
+          const after = { epoch: tail.epoch, seq: Math.max(0, ...tail.entries.map((row) => row.seqEnd)) };
+          void entry.bridge
+            .observeHandoffTurn({
+              messageId: `handoff:${parsed.threadId}:${Date.now().toString(36)}`,
+              conversationKey: existingConv,
+              chatId: parsed.chatId,
+              threadId: parsed.threadId,
+              agentId: input.agentId,
+              after,
+            })
+            .catch(() => {});
+        }
+        return {
+          connectionId: conn.id,
+          connectionName: conn.name,
+          conversationKey: existingConv,
+          chatId: parsed.chatId,
+          threadId: parsed.threadId,
+          reused: true,
+          watchingActiveTurn,
+        };
+      }
+    }
+
+    if (!entry.adapter.openDirectChat) {
+      throw new UserFacingError("当前 Slack 适配器不支持主动发起私聊。");
+    }
+    const timeline = await agent.timeline.refetch({ direction: "tail", limit: 60 });
+    const recent = extractRecentContext(timeline.entries, 3, 90);
+    const after = {
+      epoch: timeline.epoch,
+      seq: Math.max(0, ...timeline.entries.map((row) => row.seqEnd)),
+    };
+    const chatId = await entry.adapter.openDirectChat(operatorId);
+    const watchingActiveTurn = Boolean(snapshot.agent.activeTurn);
+    const cardText = formatSlackHandoffCard({
+      title: snapshot.agent.title,
+      agentId: input.agentId,
+      status: snapshot.agent.status,
+      provider: snapshot.agent.provider,
+      model: snapshot.agent.runtimeInfo?.model ?? null,
+      cwd: snapshot.agent.cwd ?? null,
+      recent,
+      watchingActiveTurn,
+    });
+    const sent = await entry.adapter.sendText({ chatId, text: cardText });
+    if (!sent.messageId) {
+      throw new UserFacingError("Slack 未返回消息时间戳，无法建立接管 thread。");
+    }
+    const threadId = sent.messageId;
+    entry.adapter.rememberOwnMessage?.(threadId);
+    entry.adapter.rememberThread?.(chatId, threadId);
+    const conversationKey = `dm:${chatId}:${threadId}`;
+
+    await this.registry.bindConversation(
+      conn.id,
+      conversationKey,
+      { kind: "agent", agentId: input.agentId, sharedHistory: false },
+      true,
+    );
+    await entry.state.mutate((draft) => {
+      for (const [key, conv] of Object.entries(draft.conversations)) {
+        if (key !== conversationKey && conv.agentId === input.agentId) {
+          delete draft.conversations[key];
+        }
+      }
+      for (const job of Object.values(draft.jobs)) {
+        if (job.agentId === input.agentId && job.conversationKey !== conversationKey && job.followup) {
+          job.followup = null;
+        }
+      }
+      draft.conversations[conversationKey] = {
+        title: snapshot.agent.title ?? null,
+        agentId: input.agentId,
+        workspaceId: snapshot.agent.workspaceId ?? null,
+        updatedAt: Date.now(),
+      };
+    });
+
+    if (watchingActiveTurn) {
+      void entry.bridge
+        .observeHandoffTurn({
+          messageId: `handoff:${threadId}:${Date.now().toString(36)}`,
+          conversationKey,
+          chatId,
+          threadId,
+          agentId: input.agentId,
+          after,
+        })
+        .catch(() => {});
+    }
+
+    return {
+      connectionId: conn.id,
+      connectionName: conn.name,
+      conversationKey,
+      chatId,
+      threadId,
+      reused: false,
+      watchingActiveTurn,
     };
   }
 }
