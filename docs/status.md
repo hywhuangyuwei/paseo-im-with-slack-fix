@@ -85,6 +85,14 @@
 - 验证：修改前新增 `edit`/`stream` 进度模式回归复现首条消息被覆写为模型回复；修复后双侧 `npm run typecheck`、默认 `npm test` 131/131（模型定向 36/36）、`check:package`、`check:runtime`、脱敏与文档链接守卫及 `git diff --check` 全绿。用户授权 reload/push 后执行 `paseo plugin reload paseo-im --json` 热重载成功（`enabled=true`、`status=running`），`verify-plugin.mjs` 确认 `im.list=12`、Pi choices 可用、Slack `running/ready=true`、`lastError=null`、`im.test=true`；`verify-live.mjs` 独立 Pi 验收通过并归档 3 个自建验收 agent。详情见 gotchas §13 与 `docs/webui-acceptance.md`。
 - Agent participation: autonomous (deployment/push authorized by user); model: `nv-infer/gcp/google/gemini-4-argon`。
 
+### Slack 原生任务状态流（Plan / Task Card）与工作生命周期 Emoji（`feat/pi-model-command` 分支）
+
+- 新增 [server/task-steps.ts](../server/task-steps.ts)，从 Paseo 投影时间线提取 `tool_call`、`reasoning`、`compaction`、`todo` 步骤，生成简洁原生英文标题与状态（`in_progress` / `complete` / `error`），文件 `read`/`write`/`edit` 步骤直接标注行数/增删行数（不展示具体起始行号，也不泄露原始文件内容或大段 stdout），并复用同一次分页扫描提供阶段边界与步骤切片。
+- [SlackAdapter](../server/channels/slack/index.ts) 新增 `startTaskStream` / `updateTaskStream` / `finishTaskStream`（`chat.startStream(task_display_mode: "plan")` + `chat.appendStream(chunks)` + `chat.stopStream(chunks)`，按需附带 `recipient_team_id` / `recipient_user_id`，不与顶层 `markdown_text` 混传；含 8.5 分钟超时与 48 步上限主动切流，原生流不可用时自动降级回 `⏳` 占位 + `chat.update`）。
+- [SlackAdapter](../server/channels/slack/index.ts) 开启 `reactions: true`，实现 `addReaction` / `removeReaction`（`reactions.add` / `reactions.remove`，幂等忽略 `already_reacted` / `no_reaction`，缺失 `reactions:write` 给出明确提示）。
+- [ProgressSink](../server/progress.ts) 与 [Bridge](../server/bridge.ts) 接入 2 秒步进轮询（仅步骤或 5 秒耗时变化时写入）、阶段性回复封口当前 Plan 卡片并无缝续开下一张卡片、最终回答直接合入末张卡片 `stopStream`（无步骤直出答复省略空 Plan 标题）；任务开始时给触发用户消息贴 `eyes`（👀），完成换成 `white_check_mark`（✅），失败换成 `x`（❌），超时进入 deferred 保留 `eyes` 至补发完成再换 `white_check_mark`；纯 `!m` 查询/切换不贴 Emoji，反应接口失败不阻断回复送达。
+- 验证：新增 [tests/task-steps.test.ts](../tests/task-steps.test.ts)、[tests/task-stream-bridge.test.ts](../tests/task-stream-bridge.test.ts) 与 [tests/channels/slack.test.ts](../tests/channels/slack.test.ts) 4 项单测并纳入默认 `npm test`（双侧 `npm run typecheck`、`npm test` 206/206、`check:package`、`check:runtime`、脱敏与文档链接守卫、`git diff --check` 全绿）。
+
 ### Paseo 对话移交 Slack 接管（`/slack` 与 `!detach`，2026-12-09）
 
 - 新增 Paseo UI 会话内 `/slack` 斜杠命令（[index.client.tsx](../index.client.tsx)、[shared/handoff.ts](../shared/handoff.ts)）与 `im.handoff` RPC（[shared/contracts.ts](../shared/contracts.ts)），支持将任意 workspace / `cwd` 的非 Slack Paseo 对话移交已启用的 Slack 连接（默认向 `policy.operators[0]` 发起 DM，支持 `/slack new` 强制新开 thread 与 `/slack <连接名>` 指定连接）。

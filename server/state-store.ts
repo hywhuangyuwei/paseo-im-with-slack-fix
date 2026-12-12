@@ -77,6 +77,7 @@ export const jobSchema = z
       uncertain: z.boolean(),
     }).strict().optional(),
     progressMessageId: z.string().max(256).nullable().default(null),
+    reaction: z.enum(["working", "done", "failed"]).optional(),
     question: questionSchema.nullable().default(null),
     questionReply: z
       .object({

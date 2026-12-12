@@ -12,7 +12,7 @@ import {
   waitForTask,
   type ParsedQuestion,
 } from "./agents.ts";
-import type { ChannelAdapter } from "./channels/types.ts";
+import type { ChannelAdapter, TaskStepUpdate } from "./channels/types.ts";
 import { AgentQueue } from "./queue.ts";
 import { splitChunks } from "./format/chunks.ts";
 import { isAuthorized, deniedHint } from "./policy.ts";
@@ -34,10 +34,32 @@ import type { Job, StateStore } from "./state-store.ts";
 import { advanceFollowup } from "./followup.ts";
 import { parseDetachCommand } from "./handoff.ts";
 import { collectStagedReplies, type StageEntry } from "./staged-replies.ts";
+import {
+  collectTaskSteps,
+  finalizeSteps,
+  formatPlanTitle,
+  sliceStepsForWindow,
+} from "./task-steps.ts";
 
 const maxInputChars = 12_000;
 export const progressIntervalMs = 5_000;
+export const taskStreamIntervalMs = 2_000;
 const timelineScanLimit = 200;
+const SLACK_WORKING_REACTION = "eyes";
+const SLACK_DONE_REACTION = "white_check_mark";
+const SLACK_FAILED_REACTION = "x";
+
+interface TaskProgressTracker {
+  stepBoundarySeq: number;
+  lastWindowTasks: TaskStepUpdate[];
+}
+
+interface TurnSyncResult {
+  duplicate: boolean;
+  tasks: TaskStepUpdate[];
+  generatingReply: boolean;
+  activity?: string;
+}
 
 export interface BridgeDeps {
   connectionId: string;
@@ -229,18 +251,72 @@ export class Bridge {
 
   private progress(job: Job): ProgressSink {
     const adapter = this.deps.adapter();
-    return createProgressSink(adapter, job.chatId, job.threadId ?? undefined, this.deps.log,
-      adapter.channel === "slack" ? job.progressMessageId : null);
+    return createProgressSink(
+      adapter,
+      job.chatId,
+      job.threadId ?? undefined,
+      this.deps.log,
+      adapter.channel === "slack" ? job.progressMessageId : null,
+      { recipientUserId: job.handoff ? undefined : job.senderId },
+    );
   }
 
-  private async startProgress(jobId: string, sink: ProgressSink): Promise<void> {
-    await sink.start();
-    if (sink.messageId && this.deps.state.job(jobId)?.progressMessageId !== sink.messageId) {
-      this.deps.state.updateJob(jobId, { progressMessageId: sink.messageId });
+  private supportsSlackReactions(): boolean {
+    const adapter = this.deps.adapter();
+    return (
+      adapter.channel === "slack" &&
+      adapter.capabilities.reactions &&
+      Boolean(adapter.addReaction && adapter.removeReaction)
+    );
+  }
+
+  private async markWorkingReaction(jobId: string): Promise<void> {
+    if (!this.supportsSlackReactions()) return;
+    const job = this.deps.state.job(jobId);
+    if (!job || job.handoff || isCommandOnlyJob(job)) return;
+    if (job.reaction === "working" || job.reaction === "done") return;
+    try {
+      await this.deps.adapter().addReaction!(job.messageId, job.chatId, SLACK_WORKING_REACTION);
+      this.deps.state.updateJob(jobId, { reaction: "working" });
+    } catch (error) {
+      this.deps.log("warn", `Slack 工作中表情标记失败：${(error as Error).message}`);
     }
   }
 
-  private async refreshProgress(jobId: string, sink: ProgressSink, elapsed: number): Promise<void> {
+  private async settleReaction(jobId: string, outcome: "done" | "failed"): Promise<void> {
+    if (!this.supportsSlackReactions()) return;
+    const job = this.deps.state.job(jobId);
+    if (!job || job.handoff || job.reaction !== "working") return;
+    const adapter = this.deps.adapter();
+    try {
+      await adapter.removeReaction!(job.messageId, job.chatId, SLACK_WORKING_REACTION);
+    } catch (error) {
+      this.deps.log("warn", `Slack 移除工作中表情失败：${(error as Error).message}`);
+    }
+    const nextEmoji = outcome === "done" ? SLACK_DONE_REACTION : SLACK_FAILED_REACTION;
+    try {
+      await adapter.addReaction!(job.messageId, job.chatId, nextEmoji);
+    } catch (error) {
+      this.deps.log("warn", `Slack 完成表情标记失败：${(error as Error).message}`);
+    }
+    this.deps.state.updateJob(jobId, { reaction: outcome });
+  }
+
+  private async startProgress(jobId: string, sink: ProgressSink): Promise<void> {
+    await this.markWorkingReaction(jobId);
+    await sink.start();
+    const persistentId = sink.persistentMessageId;
+    if (persistentId && this.deps.state.job(jobId)?.progressMessageId !== persistentId) {
+      this.deps.state.updateJob(jobId, { progressMessageId: persistentId });
+    }
+  }
+
+  private async refreshProgress(
+    jobId: string,
+    sink: ProgressSink,
+    elapsed: number,
+    tracker: TaskProgressTracker,
+  ): Promise<void> {
     const mode = this.deps.adapter().capabilities.progress;
     if (mode === "none") return;
     if (mode === "typing") {
@@ -250,24 +326,43 @@ export class Bridge {
     if (!sink.messageId) return;
     const current = this.deps.state.job(jobId);
     if (!current || current.delivery === "done") return;
-    await this.preserveStages(jobId, sink, elapsed).catch((error) => {
+    const sync = await this.syncTurnProgress(jobId, sink, elapsed, tracker).catch((error) => {
       this.deps.log("warn", `阶段回复读取失败：${(error as Error).message}`);
+      return null;
     });
     if (this.deps.signal.aborted) return;
+    if (sink.usesNativeTaskStream) {
+      const tasks = sync?.tasks ?? tracker.lastWindowTasks;
+      const title = formatPlanTitle({
+        phase: "working",
+        tasks,
+        elapsedSeconds: elapsed,
+        generatingReply: sync?.generatingReply,
+      });
+      await sink.refreshTasks(elapsed, {
+        title,
+        tasks,
+        activity: sync?.activity,
+      });
+      return;
+    }
     const activity = await this.describeActivity(current).catch(() => undefined);
-    if (!this.deps.signal.aborted) await sink.refresh(elapsed, activity);
+    if (!this.deps.signal.aborted) {
+      if (this.deps.adapter().startTaskStream) {
+        await sink.refreshTasks(elapsed, {
+          title: "",
+          tasks: [],
+          activity: activity ?? sync?.activity,
+        });
+      } else {
+        await sink.refresh(elapsed, activity);
+      }
+    }
   }
 
-  /** One snapshot scan per clock tick (also once before finalization). Never
-   * consume a mutable trailing row with a cursor, and never relay reasoning or
-   * output belonging to a different input/automatic wakeup. */
-  private async preserveStages(jobId: string, sink: ProgressSink, elapsed: number, answer?: string): Promise<boolean> {
-    const { state, signal } = this.deps;
-    const adapter = this.deps.adapter();
-    const job = state.job(jobId);
-    if (adapter.channel !== "slack" || adapter.capabilities.progress !== "edit" || !job?.after
-      || !job.agentId || job.dispatch !== "sent" || job.questionReply || job.handoff
-      || job.stagedReplies?.uncertain || job.stagedReplies?.sending) return false;
+  private async scanTurnEntries(job: Job): Promise<StageEntry[] | null> {
+    if (!job.after || !job.agentId || job.dispatch !== "sent") return null;
+    const { signal } = this.deps;
     const agent = (await this.deps.daemon()).agents.ref(job.agentId);
     let cursor = { ...job.after };
     const rows = new Map<number, StageEntry>();
@@ -275,7 +370,9 @@ export class Bridge {
     while (true) {
       signal.throwIfAborted();
       const page = await agent.timeline.refetch({ direction: "after", cursor, limit: 200 });
-      if (page.error || page.epoch !== job.after.epoch || page.reset || page.staleCursor || page.gap) return false;
+      if (page.error || page.epoch !== job.after.epoch || page.reset || page.staleCursor || page.gap) {
+        return null;
+      }
       // An overlapping row can have grown since an earlier page. Replace its
       // snapshot version rather than discarding it or appending duplicate text.
       for (const entry of page.entries) {
@@ -284,42 +381,139 @@ export class Bridge {
         if (!previous || entry.seqEnd >= previous.seqEnd) rows.set(entry.seqStart, entry);
       }
       if (!page.hasNewer) break;
-      if (!page.endCursor || page.endCursor.seq <= cursor.seq || ++pages >= 100) return false;
+      if (!page.endCursor || page.endCursor.seq <= cursor.seq || ++pages >= 100) return null;
       cursor = page.endCursor;
     }
-    const snapshot = collectStagedReplies([...rows.values()].sort((a, b) => a.seqStart - b.seqStart),
-      messageIdentity(this.deps.connectionId, jobId));
-    if (!snapshot) return false;
-    const recorded = structuredClone(job.stagedReplies ?? { delivered: [], last: null, sending: null, uncertain: false });
-    for (const stage of snapshot.stages) {
-      if (recorded.delivered.includes(stage.id)) continue;
-      if (recorded.delivered.length >= 1000) break;
-      signal.throwIfAborted();
-      recorded.sending = stage.id;
-      await state.mutate((draft) => { draft.jobs[jobId]!.stagedReplies = structuredClone(recorded); });
-      try {
-        await sink.stage(stage.text, elapsed);
-      } catch (error) {
-        recorded.uncertain = true;
-        await state.mutate((draft) => {
-          draft.jobs[jobId]!.stagedReplies = structuredClone(recorded);
-          draft.jobs[jobId]!.progressMessageId = null;
-        });
-        this.deps.log("warn", `阶段回复投递状态不确定，停止阶段重发但保留最终回复：${(error as Error).message}`);
-        return false;
-      }
-      recorded.delivered.push(stage.id);
-      recorded.last = stage;
-      recorded.sending = null;
-      await state.mutate((draft) => {
-        draft.jobs[jobId]!.stagedReplies = structuredClone(recorded);
-        draft.jobs[jobId]!.progressMessageId = sink.messageId;
-      });
+    return [...rows.values()].sort((a, b) => a.seqStart - b.seqStart);
+  }
+
+  /** One snapshot scan per clock tick (also once before finalization). Extracts
+   * both sealed staged replies and live Agent working steps from the same
+   * projected snapshot, never consuming mutable rows with a cursor or relaying
+   * output belonging to a different input/automatic wakeup. */
+  private async syncTurnProgress(
+    jobId: string,
+    sink: ProgressSink,
+    elapsed: number,
+    tracker: TaskProgressTracker,
+    answer?: string,
+  ): Promise<TurnSyncResult> {
+    const empty: TurnSyncResult = { duplicate: false, tasks: [], generatingReply: false };
+    const { state, signal } = this.deps;
+    const adapter = this.deps.adapter();
+    const job = state.job(jobId);
+    if (
+      adapter.channel !== "slack" ||
+      adapter.capabilities.progress !== "edit" ||
+      !job?.after ||
+      !job.agentId ||
+      job.dispatch !== "sent"
+    ) {
+      return empty;
     }
-    // A tool-only ending may leave lastMessage equal to an already delivered
-    // stage. Close the trailing clock, don't emit that same message twice.
-    return Boolean(answer && snapshot.last && recorded.last?.id === snapshot.last.id
-      && recorded.last.text === answer && snapshot.last.text === answer);
+
+    const canStage = Boolean(
+      !job.questionReply &&
+        !job.handoff &&
+        !job.stagedReplies?.uncertain &&
+        !job.stagedReplies?.sending,
+    );
+    const wantsSteps = sink.usesNativeTaskStream;
+    if (!canStage && !wantsSteps) return empty;
+
+    const entries = await this.scanTurnEntries(job);
+    if (!entries) return empty;
+
+    const identity = messageIdentity(this.deps.connectionId, jobId);
+    const stepSnapshot = wantsSteps
+      ? collectTaskSteps(entries, { identity, mode: job.handoff ? "after" : "identity" })
+      : null;
+
+    let duplicate = false;
+    if (canStage) {
+      const snapshot = collectStagedReplies(entries, identity);
+      if (snapshot) {
+        const recorded = structuredClone(
+          job.stagedReplies ?? { delivered: [], last: null, sending: null, uncertain: false },
+        );
+        for (const stage of snapshot.stages) {
+          if (recorded.delivered.includes(stage.id)) {
+            const deliveredEnd = stepSnapshot?.stageEndSeqs.get(stage.id);
+            if (deliveredEnd !== undefined) {
+              tracker.stepBoundarySeq = Math.max(tracker.stepBoundarySeq, deliveredEnd);
+            }
+            continue;
+          }
+          if (recorded.delivered.length >= 1000) break;
+          signal.throwIfAborted();
+          const stageEnd = stepSnapshot?.stageEndSeqs.get(stage.id);
+          const stageTasks =
+            stepSnapshot && stageEnd !== undefined
+              ? finalizeSteps(
+                  sliceStepsForWindow(stepSnapshot.steps, tracker.stepBoundarySeq, stageEnd),
+                  "complete",
+                )
+              : [];
+          const stageTitle = formatPlanTitle({
+            phase: "completed",
+            tasks: stageTasks,
+            elapsedSeconds: elapsed,
+          });
+          recorded.sending = stage.id;
+          await state.mutate((draft) => {
+            draft.jobs[jobId]!.stagedReplies = structuredClone(recorded);
+          });
+          try {
+            await sink.stage(
+              stage.text,
+              elapsed,
+              sink.usesNativeTaskStream ? { title: stageTitle, tasks: stageTasks } : undefined,
+            );
+          } catch (error) {
+            recorded.uncertain = true;
+            await state.mutate((draft) => {
+              draft.jobs[jobId]!.stagedReplies = structuredClone(recorded);
+              draft.jobs[jobId]!.progressMessageId = null;
+            });
+            this.deps.log(
+              "warn",
+              `阶段回复投递状态不确定，停止阶段重发但保留最终回复：${(error as Error).message}`,
+            );
+            return empty;
+          }
+          recorded.delivered.push(stage.id);
+          recorded.last = stage;
+          recorded.sending = null;
+          if (stageEnd !== undefined) {
+            tracker.stepBoundarySeq = Math.max(tracker.stepBoundarySeq, stageEnd);
+          }
+          await state.mutate((draft) => {
+            draft.jobs[jobId]!.stagedReplies = structuredClone(recorded);
+            draft.jobs[jobId]!.progressMessageId = sink.persistentMessageId;
+          });
+        }
+        // A tool-only ending may leave lastMessage equal to an already delivered
+        // stage. Close the trailing clock, don't emit that same message twice.
+        duplicate = Boolean(
+          answer &&
+            snapshot.last &&
+            recorded.last?.id === snapshot.last.id &&
+            recorded.last.text === answer &&
+            snapshot.last.text === answer,
+        );
+      }
+    }
+
+    const tasks = stepSnapshot
+      ? sliceStepsForWindow(stepSnapshot.steps, tracker.stepBoundarySeq)
+      : [];
+    tracker.lastWindowTasks = tasks;
+    return {
+      duplicate,
+      tasks,
+      generatingReply: stepSnapshot?.generatingReply ?? false,
+      activity: stepSnapshot?.activity,
+    };
   }
 
   private async describeActivity(job: Job): Promise<string | undefined> {
@@ -494,15 +688,21 @@ export class Bridge {
       job = state.job(jobId)!;
     }
     const sink = this.progress(job);
+    const tracker: TaskProgressTracker = { stepBoundarySeq: 0, lastWindowTasks: [] };
     let refreshing: Promise<void> | null = null;
     const createdAt = job.createdAt;
     const elapsed = () => Math.max(1, Math.round((Date.now() - createdAt) / 1000));
+    const intervalMs = readAdapter().startTaskStream ? taskStreamIntervalMs : progressIntervalMs;
     const timer = setInterval(() => {
       // Serialize the ENTIRE read/rotate/refresh cycle, not just chat.update.
       // Slow timeline/API calls skip ticks instead of building a backlog.
       if (refreshing || signal.aborted) return;
-      refreshing = this.refreshProgress(jobId, sink, elapsed()).catch(() => {}).finally(() => { refreshing = null; });
-    }, progressIntervalMs);
+      refreshing = this.refreshProgress(jobId, sink, elapsed(), tracker)
+        .catch(() => {})
+        .finally(() => {
+          refreshing = null;
+        });
+    }, intervalMs);
     try {
       if (!parseModelCommand(job.text)) {
         await this.startProgress(jobId, sink);
@@ -512,20 +712,36 @@ export class Bridge {
       const answer = await this.answerWithTimeout(job, sink, budgetMs, signal);
       clearInterval(timer);
       await refreshing;
-      await this.finishAnswer(job, answer, sink, signal);
+      await this.finishAnswer(job, answer, sink, tracker, signal);
     } catch (error) {
       clearInterval(timer);
       await refreshing;
       if (this.deps.signal.aborted) return;
       if (signal.aborted) {
-        await sink.abandon().catch(() => {});
+        const stoppedTasks = finalizeSteps(tracker.lastWindowTasks, "error");
+        await sink
+          .abandon(
+            formatPlanTitle({ phase: "stopped", tasks: stoppedTasks, elapsedSeconds: elapsed() }),
+            stoppedTasks,
+          )
+          .catch(() => {});
+        await this.settleReaction(jobId, "failed");
         return;
       }
-      await sink.abandon().catch(() => {});
-      const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
-      this.deps.log("error", `投递失败（${jobId}）：${raw}`);
-      this.deps.log("error", `投递失败原因（${jobId}）：${userMessage(error)}`);
       if (error instanceof DeferredTimeoutError) {
+        await sink
+          .abandon(
+            formatPlanTitle({
+              phase: "timeout",
+              tasks: tracker.lastWindowTasks,
+              elapsedSeconds: elapsed(),
+            }),
+            tracker.lastWindowTasks,
+          )
+          .catch(() => {});
+        const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
+        this.deps.log("error", `投递失败（${jobId}）：${raw}`);
+        this.deps.log("error", `投递失败原因（${jobId}）：${userMessage(error)}`);
         await state.mutate((draft) => {
           const entry = draft.jobs[jobId];
           if (entry) entry.deadlineAt = Date.now() + 60_000;
@@ -540,6 +756,17 @@ export class Bridge {
           .catch(() => {});
         return;
       }
+      const failedTasks = finalizeSteps(tracker.lastWindowTasks, "error");
+      await sink
+        .abandon(
+          formatPlanTitle({ phase: "failed", tasks: failedTasks, elapsedSeconds: elapsed() }),
+          failedTasks,
+        )
+        .catch(() => {});
+      await this.settleReaction(jobId, "failed");
+      const raw = error instanceof Error ? (error.stack ?? error.message) : String(error);
+      this.deps.log("error", `投递失败（${jobId}）：${raw}`);
+      this.deps.log("error", `投递失败原因（${jobId}）：${userMessage(error)}`);
       const text = userMessage(error);
       const current = state.updateJob(jobId, { failure: text });
       if (current?.dispatch !== null) {
@@ -615,21 +842,37 @@ export class Bridge {
     job: Job,
     answer: string,
     sink: ProgressSink,
+    tracker: TaskProgressTracker,
     signal: AbortSignal = this.deps.signal,
   ): Promise<void> {
     const elapsed = () => Math.max(1, Math.round((Date.now() - job.createdAt) / 1000));
-    const duplicate = await this.preserveStages(job.messageId, sink, elapsed(), answer).catch(() => false);
+    const sync = await this.syncTurnProgress(job.messageId, sink, elapsed(), tracker, answer).catch(
+      () => ({ duplicate: false, tasks: tracker.lastWindowTasks, generatingReply: false }),
+    );
     signal.throwIfAborted();
-    const text = duplicate ? `✅ 已完成 · ${elapsed()}s` : answer;
+    const text = sync.duplicate ? `✅ 已完成 · ${elapsed()}s` : answer;
     const adapter = this.deps.adapter();
     const chunks = splitChunks(text, adapter.capabilities.maxChunkChars);
-    const replaced = await sink.finish(chunks[0] ?? text).catch((error) => {
-      this.deps.log("warn", `进度消息改写失败：${(error as Error).message}`);
-      return null;
+    const finalTasks = finalizeSteps(sync.tasks, "complete");
+    const finalTitle = formatPlanTitle({
+      phase: "completed",
+      tasks: finalTasks,
+      elapsedSeconds: elapsed(),
     });
+    const replaced = await sink
+      .finish(
+        chunks[0] ?? text,
+        sink.usesNativeTaskStream ? { title: finalTitle, tasks: finalTasks } : undefined,
+      )
+      .catch((error) => {
+        this.deps.log("warn", `进度消息改写失败：${(error as Error).message}`);
+        return null;
+      });
     for (const chunk of replaced ? chunks.slice(1) : chunks) {
       const sent = await adapter.sendText({
-        chatId: job.chatId, threadId: job.threadId ?? undefined, text: chunk,
+        chatId: job.chatId,
+        threadId: job.threadId ?? undefined,
+        text: chunk,
         replyToId: replaced ? undefined : job.messageId,
       });
       if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
@@ -639,13 +882,27 @@ export class Bridge {
   }
 
   private async deliverAnswer(job: Job, answer: string): Promise<void> {
-    const { state, adapter: readAdapter } = this.deps;
+    const { adapter: readAdapter } = this.deps;
     const adapter = readAdapter();
-    if (adapter.channel === "slack" && adapter.capabilities.progress === "edit" && job.dispatch === "sent"
-      && job.after && !job.questionReply && !job.failure) {
-      const sink = createProgressSink(adapter, job.chatId, job.threadId ?? undefined, this.deps.log);
+    if (
+      adapter.channel === "slack" &&
+      adapter.capabilities.progress === "edit" &&
+      job.dispatch === "sent" &&
+      job.after &&
+      !job.questionReply &&
+      !job.failure
+    ) {
+      const sink = createProgressSink(
+        adapter,
+        job.chatId,
+        job.threadId ?? undefined,
+        this.deps.log,
+        null,
+        { recipientUserId: job.handoff ? undefined : job.senderId },
+      );
+      const tracker: TaskProgressTracker = { stepBoundarySeq: 0, lastWindowTasks: [] };
       await this.startProgress(job.messageId, sink);
-      await this.finishAnswer(job, answer, sink);
+      await this.finishAnswer(job, answer, sink, tracker);
       return;
     }
     const chunks = splitChunks(answer, readAdapter().capabilities.maxChunkChars);
@@ -658,7 +915,7 @@ export class Bridge {
       });
       if (sent.messageId) readAdapter().rememberOwnMessage?.(sent.messageId);
     }
-    await this.completeDelivery(job.messageId, answer);
+    await this.completeDelivery(job.messageId, answer, Boolean(job.failure));
     this.deps.deferred.resolve(job.messageId);
   }
 
@@ -666,7 +923,7 @@ export class Bridge {
    * starts only for newly delivered IM jobs, never retroactively for old jobs.
    * Unconsumed pendingTasks from the same conversation and agent are caught up
    * to this job's pre-dispatch cursor and handed off to the new watcher. */
-  private async completeDelivery(jobId: string, answer: string): Promise<void> {
+  private async completeDelivery(jobId: string, answer: string, failed = false): Promise<void> {
     const { state, followups } = this.deps;
     const current = state.job(jobId);
     const tracksFollowup = Boolean(followups && current && current.after && current.dispatch === "sent" && !current.questionReply && !current.handoff);
@@ -691,6 +948,7 @@ export class Bridge {
       }
       entry.updatedAt = Date.now();
     });
+    await this.settleReaction(jobId, failed ? "failed" : "done");
     if (state.job(jobId)?.followup) followups?.track(jobId);
   }
 

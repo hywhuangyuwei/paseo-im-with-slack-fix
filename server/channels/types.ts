@@ -58,6 +58,21 @@ export interface AdapterContext<C extends Connection = Connection> {
   setDefaultPiModel?: (senderId: string, modelId: string) => Promise<void>;
 }
 
+export type TaskStepStatus = "in_progress" | "complete" | "error";
+
+export interface TaskStepUpdate {
+  id: string;
+  title: string;
+  status: TaskStepStatus;
+  details?: string;
+  output?: string;
+}
+
+export interface TaskStreamHandle {
+  readonly streamId: string;
+  readonly fallback: boolean;
+}
+
 export interface ChannelAdapter {
   readonly channel: ChannelId;
   readonly capabilities: ChannelCapabilities;
@@ -69,8 +84,32 @@ export interface ChannelAdapter {
   streamStart?(chatId: string, threadId?: string): Promise<{ streamId: string }>;
   streamAppend?(streamId: string, text: string): Promise<void>;
   streamFinish?(streamId: string, text: string): Promise<{ messageId?: string }>;
+  startTaskStream?(params: {
+    chatId: string;
+    threadId?: string;
+    recipientUserId?: string;
+    title: string;
+  }): Promise<TaskStreamHandle>;
+  updateTaskStream?(
+    streamId: string,
+    update: {
+      title?: string;
+      tasks?: TaskStepUpdate[];
+      fallbackText?: string;
+    },
+  ): Promise<void>;
+  finishTaskStream?(
+    streamId: string,
+    params: {
+      title?: string;
+      tasks?: TaskStepUpdate[];
+      markdownText?: string;
+      fallbackText?: string;
+    },
+  ): Promise<{ messageId?: string }>;
   sendTyping?(chatId: string): Promise<void>;
   addReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;
+  removeReaction?(messageId: string, chatId: string, emoji: string): Promise<void>;
   leaveChat?(chatId: string): Promise<void>;
   /** Credential/transport sanity check invoked from the settings screen. */
   testConnection?(): Promise<{ ok: boolean; detail?: string }>;

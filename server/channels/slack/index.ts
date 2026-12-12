@@ -30,6 +30,8 @@ import type {
   ChannelAdapter,
   ChannelDefinition,
   ConfiguredFields,
+  TaskStepUpdate,
+  TaskStreamHandle,
 } from "../types.ts";
 import {
   createFileDownloader,
@@ -68,6 +70,11 @@ const HELLO_TIMEOUT_MS = 20_000;
 /** chat.postMessage 上限 38k；chunk 11000 留足余量并便于进度原位替换。 */
 const MAX_CHUNK_CHARS = 11_000;
 const STREAM_PLACEHOLDER = "…";
+const TASK_FALLBACK_PLACEHOLDER = "⏳ 正在处理…";
+/** Slack 单条流硬上限 10 分钟；8.5 分钟主动切流避免被系统强制标红 error。 */
+export const SLACK_TASK_STREAM_MAX_AGE_MS = 8.5 * 60_000;
+/** Slack Plan Block 单卡最多 50 个 task；48 个时主动切流留出余量。 */
+export const SLACK_TASK_STREAM_MAX_TASKS = 48;
 /** Token 失效类 provider code → 可执行的中文提示。 */
 const BOT_TOKEN_ERROR_CODES = ["invalid_auth", "not_authed", "token_revoked", "account_inactive"];
 const APP_TOKEN_ERROR_CODES = ["invalid_auth", "not_authed", "token_revoked", "account_inactive"];
@@ -96,7 +103,7 @@ const SLACK_CAPABILITIES: ChannelCapabilities = {
   markdown: "custom",
   uploadImage: true,
   uploadFile: true,
-  reactions: false,
+  reactions: true,
   typing: false,
   maxChunkChars: MAX_CHUNK_CHARS,
   threads: true,
@@ -685,6 +692,39 @@ interface ActiveStream {
   broken: boolean;
 }
 
+interface ActiveTaskStream {
+  channel: string;
+  threadId?: string;
+  recipientUserId?: string;
+  currentTs: string;
+  startedAt: number;
+  fallback: boolean;
+  broken: boolean;
+  lastTitle: string;
+  lastFallbackText: string;
+  taskIds: Set<string>;
+  taskSnapshots: Map<string, string>;
+}
+
+function serializeTaskStep(task: TaskStepUpdate): string {
+  return JSON.stringify([task.title, task.status, task.details ?? "", task.output ?? ""]);
+}
+
+function toTaskUpdateChunk(task: TaskStepUpdate): Record<string, unknown> {
+  return {
+    type: "task_update",
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    ...(task.details ? { details: task.details } : {}),
+    ...(task.output ? { output: task.output } : {}),
+  };
+}
+
+function normalizeEmojiName(emoji: string): string {
+  return emoji.trim().replace(/^:+|:+$/g, "");
+}
+
 export class SlackAdapter implements ChannelAdapter {
   readonly channel: ChannelId = "slack";
   readonly capabilities = SLACK_CAPABILITIES;
@@ -709,6 +749,7 @@ export class SlackAdapter implements ChannelAdapter {
   #botId = "";
   #dashboardChannelId: string | undefined;
   #streams = new Map<string, ActiveStream>();
+  #taskStreams = new Map<string, ActiveTaskStream>();
 
   constructor(ctx: AdapterContext<SlackConnection>, deps: SlackDeps) {
     this.#ctx = ctx;
@@ -770,6 +811,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.#abort.abort(new Error("Slack 适配器已停止"));
     this.#closeSocket();
     this.#streams.clear();
+    this.#taskStreams.clear();
     this.#stoppedGate.resolve();
     this.#ready.reject(new Error("Slack 适配器已停止"));
     // 停止前把 seen/own 状态落盘，保证重启后去重仍生效
@@ -1641,6 +1683,358 @@ export class SlackAdapter implements ChannelAdapter {
       if (id) this.#rememberOwn(id);
     }
     return { messageId: streamId };
+  }
+
+  async startTaskStream(params: {
+    chatId: string;
+    threadId?: string;
+    recipientUserId?: string;
+    title: string;
+  }): Promise<TaskStreamHandle> {
+    if (params.threadId) this.#rememberThread(params.chatId, params.threadId);
+    try {
+      const ts = await this.#startRawTaskStream(
+        params.chatId,
+        params.threadId,
+        params.recipientUserId,
+        params.title,
+      );
+      this.#rememberOwn(ts);
+      this.#taskStreams.set(ts, {
+        channel: params.chatId,
+        threadId: params.threadId,
+        recipientUserId: params.recipientUserId,
+        currentTs: ts,
+        startedAt: Date.now(),
+        fallback: false,
+        broken: false,
+        lastTitle: params.title,
+        lastFallbackText: "",
+        taskIds: new Set(),
+        taskSnapshots: new Map(),
+      });
+      return { streamId: ts, fallback: false };
+    } catch (error) {
+      if (
+        error instanceof SlackApiError &&
+        (STREAM_UNAVAILABLE_CODES.includes(error.providerCode) ||
+          error.providerCode === "transport" ||
+          error.transient)
+      ) {
+        this.#ctx.log(
+          "warn",
+          `Slack 原生任务状态流不可用（${error.providerCode}），已自动回退占位进度条`,
+        );
+        const placeholderTs = await this.#postMessage(
+          params.chatId,
+          params.threadId,
+          TASK_FALLBACK_PLACEHOLDER,
+        );
+        if (!placeholderTs) throw error;
+        this.#rememberOwn(placeholderTs);
+        this.#taskStreams.set(placeholderTs, {
+          channel: params.chatId,
+          threadId: params.threadId,
+          recipientUserId: params.recipientUserId,
+          currentTs: placeholderTs,
+          startedAt: Date.now(),
+          fallback: true,
+          broken: false,
+          lastTitle: params.title,
+          lastFallbackText: TASK_FALLBACK_PLACEHOLDER,
+          taskIds: new Set(),
+          taskSnapshots: new Map(),
+        });
+        return { streamId: placeholderTs, fallback: true };
+      }
+      throw error;
+    }
+  }
+
+  async updateTaskStream(
+    streamId: string,
+    update: {
+      title?: string;
+      tasks?: TaskStepUpdate[];
+      fallbackText?: string;
+    },
+  ): Promise<void> {
+    const stream = this.#taskStreams.get(streamId);
+    if (!stream) throw new Error("Slack 任务流不存在或已结束");
+    if (stream.fallback) {
+      if (update.fallbackText && update.fallbackText !== stream.lastFallbackText) {
+        await this.#updateMessage(stream.currentTs, stream.channel, update.fallbackText);
+        stream.lastFallbackText = update.fallbackText;
+      }
+      return;
+    }
+    if (stream.broken) return;
+
+    const incoming = update.tasks ?? [];
+    let changed = incoming.filter(
+      (task) => stream.taskSnapshots.get(task.id) !== serializeTaskStep(task),
+    );
+    const nextTitle = update.title?.trim();
+    let titleChanged = Boolean(nextTitle && nextTitle !== stream.lastTitle);
+    if (!changed.length && !titleChanged) return;
+
+    const newIdsCount = changed.filter((task) => !stream.taskIds.has(task.id)).length;
+    const ageExceeded = Date.now() - stream.startedAt >= SLACK_TASK_STREAM_MAX_AGE_MS;
+    const taskCapExceeded =
+      stream.taskIds.size > 0 && stream.taskIds.size + newIdsCount > SLACK_TASK_STREAM_MAX_TASKS;
+
+    if (ageExceeded || taskCapExceeded) {
+      const rotated = await this.#rotateTaskStream(stream, nextTitle || stream.lastTitle || "Working...");
+      if (!rotated) return;
+      // After rotation, seed the fresh stream with currently running tasks and
+      // newly changed tasks (capped at SLACK_TASK_STREAM_MAX_TASKS).
+      const activeAndChanged = new Map<string, TaskStepUpdate>();
+      for (const task of incoming) {
+        if (task.status === "in_progress") activeAndChanged.set(task.id, task);
+      }
+      for (const task of changed) activeAndChanged.set(task.id, task);
+      changed = [...activeAndChanged.values()].slice(-SLACK_TASK_STREAM_MAX_TASKS);
+      titleChanged = false; // Already passed in startStream.
+      if (!changed.length) return;
+    }
+
+    const chunks: Record<string, unknown>[] = [];
+    if (titleChanged && nextTitle) {
+      chunks.push({ type: "plan_update", title: nextTitle });
+    }
+    const accepted: TaskStepUpdate[] = [];
+    let projectedCount = stream.taskIds.size;
+    for (const task of changed) {
+      const isNew = !stream.taskIds.has(task.id);
+      if (isNew && projectedCount >= SLACK_TASK_STREAM_MAX_TASKS) continue;
+      if (isNew) projectedCount += 1;
+      accepted.push(task);
+      chunks.push(toTaskUpdateChunk(task));
+    }
+    if (!chunks.length) return;
+
+    try {
+      await this.#deps.rest("chat.appendStream", {
+        channel: stream.channel,
+        ts: stream.currentTs,
+        chunks,
+      });
+    } catch (error) {
+      if (error instanceof SlackApiError) {
+        this.#ctx.log("warn", `Slack 任务流更新失败（${error.providerCode}），将在结束时直接发最终回复`);
+        stream.broken = true;
+        await this.#stopStreamQuiet(stream.currentTs, stream.channel);
+        return;
+      }
+      throw error;
+    }
+
+    if (titleChanged && nextTitle) stream.lastTitle = nextTitle;
+    for (const task of accepted) {
+      stream.taskIds.add(task.id);
+      stream.taskSnapshots.set(task.id, serializeTaskStep(task));
+    }
+  }
+
+  async finishTaskStream(
+    streamId: string,
+    params: {
+      title?: string;
+      tasks?: TaskStepUpdate[];
+      markdownText?: string;
+      fallbackText?: string;
+    },
+  ): Promise<{ messageId?: string }> {
+    const stream = this.#taskStreams.get(streamId);
+    if (!stream) throw new Error("Slack 任务流不存在或已结束");
+    this.#taskStreams.delete(streamId);
+
+    const rawMarkdown = params.markdownText?.trim() ? params.markdownText : "";
+    const rawChunks = rawMarkdown ? splitMrkdwnChunks(rawMarkdown, MAX_CHUNK_CHARS) : [];
+    const rawFirst = rawChunks[0];
+    const restChunks = rawChunks.slice(1);
+
+    if (stream.fallback) {
+      const finalText = rawFirst ?? params.fallbackText;
+      if (finalText) {
+        await this.#updateMessage(stream.currentTs, stream.channel, finalText);
+      }
+      this.#rememberOwn(stream.currentTs);
+      if (stream.threadId) this.#rememberThread(stream.channel, stream.threadId);
+      for (const chunk of restChunks) {
+        const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
+        if (id) this.#rememberOwn(id);
+      }
+      return { messageId: stream.currentTs };
+    }
+
+    if (stream.broken) {
+      let firstPosted: string | undefined;
+      for (const chunk of rawChunks) {
+        const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
+        if (id) {
+          firstPosted ??= id;
+          this.#rememberOwn(id);
+        }
+      }
+      return firstPosted ? { messageId: firstPosted } : {};
+    }
+
+    const planChunks: Record<string, unknown>[] = [];
+    let projectedCount = stream.taskIds.size;
+    for (const task of params.tasks ?? []) {
+      if (stream.taskSnapshots.get(task.id) === serializeTaskStep(task)) continue;
+      const isNew = !stream.taskIds.has(task.id);
+      if (isNew && projectedCount >= SLACK_TASK_STREAM_MAX_TASKS) continue;
+      if (isNew) projectedCount += 1;
+      planChunks.push(toTaskUpdateChunk(task));
+    }
+    const hasAnyTasks = stream.taskIds.size > 0 || planChunks.length > 0;
+    const finalTitle = params.title?.trim();
+    if (finalTitle && (hasAnyTasks || !rawFirst) && finalTitle !== stream.lastTitle) {
+      planChunks.push({ type: "plan_update", title: finalTitle });
+    }
+
+    const stopChunks: Record<string, unknown>[] = [...planChunks];
+    if (rawFirst) {
+      stopChunks.push({ type: "markdown_text", text: rawFirst });
+    }
+
+    try {
+      await this.#deps.rest("chat.stopStream", {
+        channel: stream.channel,
+        ts: stream.currentTs,
+        ...(stopChunks.length ? { chunks: stopChunks } : {}),
+      });
+      this.#rememberOwn(stream.currentTs);
+      if (stream.threadId) this.#rememberThread(stream.channel, stream.threadId);
+      for (const chunk of restChunks) {
+        const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
+        if (id) this.#rememberOwn(id);
+      }
+      return { messageId: stream.currentTs };
+    } catch (error) {
+      if (
+        rawFirst &&
+        error instanceof SlackApiError &&
+        MARKDOWN_REJECTION_CODES.includes(error.providerCode)
+      ) {
+        try {
+          await this.#deps.rest("chat.stopStream", {
+            channel: stream.channel,
+            ts: stream.currentTs,
+            ...(planChunks.length ? { chunks: planChunks } : {}),
+          });
+        } catch {
+          await this.#stopStreamQuiet(stream.currentTs, stream.channel);
+        }
+      } else {
+        await this.#stopStreamQuiet(stream.currentTs, stream.channel);
+      }
+      let firstPosted: string | undefined;
+      for (const chunk of rawChunks) {
+        const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
+        if (id) {
+          firstPosted ??= id;
+          this.#rememberOwn(id);
+        }
+      }
+      return { messageId: firstPosted ?? stream.currentTs };
+    }
+  }
+
+  async addReaction(messageId: string, chatId: string, emoji: string): Promise<void> {
+    const name = normalizeEmojiName(emoji);
+    if (!name) return;
+    try {
+      await this.#deps.rest("reactions.add", {
+        channel: chatId,
+        timestamp: messageId,
+        name,
+      });
+    } catch (error) {
+      if (error instanceof SlackApiError && error.providerCode === "already_reacted") return;
+      if (error instanceof SlackApiError && error.providerCode === "missing_scope") {
+        throw new UserFacingError(
+          "Slack 缺少表情回复权限（reactions:write scope），请在 Slack App 后台补充权限并重新安装应用。",
+          { cause: error },
+        );
+      }
+      throw this.#sendError(error);
+    }
+  }
+
+  async removeReaction(messageId: string, chatId: string, emoji: string): Promise<void> {
+    const name = normalizeEmojiName(emoji);
+    if (!name) return;
+    try {
+      await this.#deps.rest("reactions.remove", {
+        channel: chatId,
+        timestamp: messageId,
+        name,
+      });
+    } catch (error) {
+      if (error instanceof SlackApiError && error.providerCode === "no_reaction") return;
+      if (error instanceof SlackApiError && error.providerCode === "missing_scope") {
+        throw new UserFacingError(
+          "Slack 缺少表情回复权限（reactions:write scope），请在 Slack App 后台补充权限并重新安装应用。",
+          { cause: error },
+        );
+      }
+      throw this.#sendError(error);
+    }
+  }
+
+  async #startRawTaskStream(
+    chatId: string,
+    threadId: string | undefined,
+    recipientUserId: string | undefined,
+    title: string,
+  ): Promise<string> {
+    const body: Record<string, unknown> = {
+      channel: chatId,
+      task_display_mode: "plan",
+      ...(threadId ? { thread_ts: threadId } : {}),
+      ...(this.#teamId && this.#teamId !== "__pending__" ? { recipient_team_id: this.#teamId } : {}),
+      ...(recipientUserId ? { recipient_user_id: recipientUserId } : {}),
+      ...(title.trim() ? { chunks: [{ type: "plan_update", title: title.trim() }] } : {}),
+    };
+    const started = await this.#deps.rest("chat.startStream", body);
+    const ts = asText(started.ts);
+    if (!ts) throw new Error("Slack 未返回流式消息 ts");
+    return ts;
+  }
+
+  async #rotateTaskStream(stream: ActiveTaskStream, nextTitle: string): Promise<boolean> {
+    const closeTitle = `${stream.lastTitle || "Working"} (continued)`;
+    try {
+      await this.#deps.rest("chat.stopStream", {
+        channel: stream.channel,
+        ts: stream.currentTs,
+        chunks: [{ type: "plan_update", title: closeTitle }],
+      });
+    } catch {
+      await this.#stopStreamQuiet(stream.currentTs, stream.channel);
+    }
+    try {
+      const nextTs = await this.#startRawTaskStream(
+        stream.channel,
+        stream.threadId,
+        stream.recipientUserId,
+        nextTitle,
+      );
+      this.#rememberOwn(nextTs);
+      stream.currentTs = nextTs;
+      stream.startedAt = Date.now();
+      stream.taskIds.clear();
+      stream.taskSnapshots.clear();
+      stream.lastTitle = nextTitle;
+      return true;
+    } catch (error) {
+      this.#ctx.log("warn", `Slack 任务流切流失败：${asError(error).message}`);
+      stream.broken = true;
+      return false;
+    }
   }
 
   async testConnection(): Promise<{ ok: boolean; detail?: string }> {

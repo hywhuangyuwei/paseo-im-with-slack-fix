@@ -7,7 +7,14 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { mock, test } from "node:test";
 import { createFileDownloader, createRestClient, SlackApiError, socketEventData, validateHttpsFileUrl, validateSocketUrl } from "../../server/channels/slack/api.ts";
-import { createAdapter, definition, type SlackAdapter, type SlackConnection } from "../../server/channels/slack/index.ts";
+import {
+  createAdapter,
+  definition,
+  SLACK_TASK_STREAM_MAX_AGE_MS,
+  SLACK_TASK_STREAM_MAX_TASKS,
+  type SlackAdapter,
+  type SlackConnection,
+} from "../../server/channels/slack/index.ts";
 import { splitMrkdwnChunks, toMrkdwn, toPlain } from "../../server/channels/slack/markdown.ts";
 import { decodeSlackText, isCommandLike, normalizeEvent, stripBotMention } from "../../server/channels/slack/normalize.ts";
 import type { SlackFile } from "../../server/channels/slack/schema.ts";
@@ -1996,5 +2003,262 @@ test("openDirectChat 与 rememberThread：支持主动打开 DM 并标记 thread
   } finally {
     await adapter?.stop();
     harness.cleanup();
+  }
+});
+
+test("reactions：addReaction 与 removeReaction 支持幂等处理与 missing_scope 提示", async () => {
+  const harness = makeHarness();
+  try {
+    let addCount = 0;
+    let removeCount = 0;
+    const { calls, rest } = fakeRest((call, index) => {
+      if (call.method === "reactions.add") {
+        addCount += 1;
+        if (addCount === 2) {
+          return new SlackApiError("Slack reactions.add 调用失败（already_reacted）", {
+            providerCode: "already_reacted",
+          });
+        }
+        if (addCount === 3) {
+          return new SlackApiError("Slack reactions.add 调用失败（missing_scope）", {
+            providerCode: "missing_scope",
+          });
+        }
+        return { ok: true };
+      }
+      if (call.method === "reactions.remove") {
+        removeCount += 1;
+        if (removeCount === 2) {
+          return new SlackApiError("Slack reactions.remove 调用失败（no_reaction）", {
+            providerCode: "no_reaction",
+          });
+        }
+        return { ok: true };
+      }
+      return defaultRestHandler()(call, index);
+    });
+    const adapter = createAdapter(harness.ctx, { ...stubDeps(harness.ctx), rest });
+    assert.equal(adapter.capabilities.reactions, true);
+
+    await adapter.addReaction("1700000000.000100", "D0DIRECT", ":eyes:");
+    await adapter.addReaction("1700000000.000100", "D0DIRECT", "eyes");
+    await assert.rejects(
+      () => adapter.addReaction("1700000000.000100", "D0DIRECT", "white_check_mark"),
+      (error: unknown) => error instanceof UserFacingError && /reactions:write/.test(error.message),
+    );
+    await adapter.removeReaction("1700000000.000100", "D0DIRECT", "eyes");
+    await adapter.removeReaction("1700000000.000100", "D0DIRECT", "eyes");
+
+    const addCall = calls.find((c) => c.method === "reactions.add");
+    assert.deepEqual(addCall?.body, {
+      channel: "D0DIRECT",
+      timestamp: "1700000000.000100",
+      name: "eyes",
+    });
+    const removeCall = calls.find((c) => c.method === "reactions.remove");
+    assert.deepEqual(removeCall?.body, {
+      channel: "D0DIRECT",
+      timestamp: "1700000000.000100",
+      name: "eyes",
+    });
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("taskStream：plan 模式启动、去重增量追加、终稿 chunks 合一且不混传顶层 markdown_text", async () => {
+  const harness = makeHarness();
+  try {
+    const { calls, rest } = fakeRest(defaultRestHandler());
+    const adapter = createAdapter(harness.ctx, { ...stubDeps(harness.ctx), rest });
+
+    const handle = await adapter.startTaskStream({
+      chatId: "C0CHANNEL",
+      threadId: "1700000000.000100",
+      recipientUserId: "U_USER_1",
+      title: "Working...",
+    });
+    assert.equal(handle.fallback, false);
+    assert.equal(handle.streamId, "1700000099.000100");
+
+    const startCall = calls.find((c) => c.method === "chat.startStream")!;
+    assert.deepEqual(startCall.body, {
+      channel: "C0CHANNEL",
+      task_display_mode: "plan",
+      thread_ts: "1700000000.000100",
+      recipient_team_id: TEAM_ID,
+      recipient_user_id: "U_USER_1",
+      chunks: [{ type: "plan_update", title: "Working..." }],
+    });
+
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (0/1) · 2s",
+      tasks: [{ id: "tool:c1", title: "Read server/bridge.ts", status: "in_progress" }],
+    });
+    // Identical update is deduped and produces no API call.
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (0/1) · 2s",
+      tasks: [{ id: "tool:c1", title: "Read server/bridge.ts", status: "in_progress" }],
+    });
+    assert.equal(calls.filter((c) => c.method === "chat.appendStream").length, 1);
+
+    const finished = await adapter.finishTaskStream(handle.streamId, {
+      title: "Completed 1 step · 4s",
+      tasks: [{ id: "tool:c1", title: "Read server/bridge.ts", status: "complete", output: "ok" }],
+      markdownText: "All checks passed.",
+    });
+    assert.equal(finished.messageId, "1700000099.000100");
+
+    const stopCall = calls.find((c) => c.method === "chat.stopStream")!;
+    assert.equal("markdown_text" in stopCall.body, false);
+    assert.deepEqual(stopCall.body.chunks, [
+      { type: "task_update", id: "tool:c1", title: "Read server/bridge.ts", status: "complete", output: "ok" },
+      { type: "plan_update", title: "Completed 1 step · 4s" },
+      { type: "markdown_text", text: "All checks passed." },
+    ]);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("taskStream：无任务直出答复省略空 plan_update；不可用时回退占位 + chat.update", async () => {
+  const harness = makeHarness();
+  try {
+    const { calls, rest } = fakeRest(defaultRestHandler());
+    const adapter = createAdapter(harness.ctx, { ...stubDeps(harness.ctx), rest });
+    const handle = await adapter.startTaskStream({
+      chatId: "D0DIRECT",
+      threadId: "1700000000.000100",
+      title: "Working...",
+    });
+    await adapter.finishTaskStream(handle.streamId, {
+      title: "Completed · 1s",
+      tasks: [],
+      markdownText: "2",
+    });
+    const stopCall = calls.find((c) => c.method === "chat.stopStream")!;
+    assert.deepEqual(stopCall.body.chunks, [{ type: "markdown_text", text: "2" }]);
+  } finally {
+    harness.cleanup();
+  }
+
+  const fallbackHarness = makeHarness();
+  try {
+    const { calls, rest } = fakeRest((call, index) => {
+      if (call.method === "chat.startStream") {
+        return new SlackApiError("Slack chat.startStream 调用失败（feature_not_enabled）", {
+          providerCode: "feature_not_enabled",
+        });
+      }
+      if (call.method === "chat.postMessage") return { ok: true, ts: "1700000022.000100" };
+      return defaultRestHandler()(call, index);
+    });
+    const adapter = createAdapter(fallbackHarness.ctx, { ...stubDeps(fallbackHarness.ctx), rest });
+    const handle = await adapter.startTaskStream({
+      chatId: "D0DIRECT",
+      threadId: "1700000000.000100",
+      title: "Working...",
+    });
+    assert.equal(handle.fallback, true);
+    assert.equal(handle.streamId, "1700000022.000100");
+    await adapter.updateTaskStream(handle.streamId, { fallbackText: "⏳ 5s · Working..." });
+    await adapter.finishTaskStream(handle.streamId, { markdownText: "最终答案" });
+    const updates = calls.filter((c) => c.method === "chat.update");
+    assert.equal(updates.length, 2);
+    assert.equal(updates[0]!.body.text, "⏳ 5s · Working...");
+    assert.equal(updates[1]!.body.text, "最终答案");
+  } finally {
+    fallbackHarness.cleanup();
+  }
+});
+
+test("taskStream：超 8.5 分钟或超 48 步自动切流，append 失败时终稿仍经 postMessage 送达", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const harness = makeHarness();
+  try {
+    let streamSeq = 0;
+    const { calls, rest } = fakeRest((call, index) => {
+      if (call.method === "chat.startStream") {
+        streamSeq += 1;
+        return { ok: true, ts: `170000010${streamSeq}.000100` };
+      }
+      return defaultRestHandler()(call, index);
+    });
+    const adapter = createAdapter(harness.ctx, { ...stubDeps(harness.ctx), rest });
+    const handle = await adapter.startTaskStream({
+      chatId: "D0DIRECT",
+      threadId: "1700000000.000100",
+      title: "Working...",
+    });
+
+    // 1. Trigger age rotation after 8.5 minutes.
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (0/1) · 2s",
+      tasks: [{ id: "tool:1", title: "Run command: sleep", status: "in_progress" }],
+    });
+    t.mock.timers.tick(SLACK_TASK_STREAM_MAX_AGE_MS + 1_000);
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (1/2) · 511s",
+      tasks: [
+        { id: "tool:1", title: "Run command: sleep", status: "complete" },
+        { id: "tool:2", title: "Run command: npm test", status: "in_progress" },
+      ],
+    });
+    assert.equal(calls.filter((c) => c.method === "chat.startStream").length, 2);
+    assert.equal(calls.filter((c) => c.method === "chat.stopStream").length, 1);
+
+    // 2. Trigger task-count rotation (> 48 unique tasks).
+    const manyTasks = Array.from({ length: SLACK_TASK_STREAM_MAX_TASKS }, (_, idx) => ({
+      id: `bulk:${idx}`,
+      title: `Read file-${idx}.ts`,
+      status: "complete" as const,
+    }));
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (48/48) · 520s",
+      tasks: manyTasks,
+    });
+    assert.equal(calls.filter((c) => c.method === "chat.startStream").length, 3);
+
+    const done = await adapter.finishTaskStream(handle.streamId, {
+      title: "Completed · 530s",
+      tasks: manyTasks,
+      markdownText: "Done after rotations.",
+    });
+    assert.equal(done.messageId, "1700000103.000100");
+  } finally {
+    t.mock.timers.reset();
+    harness.cleanup();
+  }
+
+  // 3. Broken appendStream falls back to postMessage on finish.
+  const brokenHarness = makeHarness();
+  try {
+    const { calls, rest } = fakeRest((call, index) => {
+      if (call.method === "chat.appendStream") {
+        return new SlackApiError("Slack chat.appendStream 调用失败（message_not_in_streaming_state）", {
+          providerCode: "message_not_in_streaming_state",
+        });
+      }
+      if (call.method === "chat.postMessage") return { ok: true, ts: "1700000200.000100" };
+      return defaultRestHandler()(call, index);
+    });
+    const adapter = createAdapter(brokenHarness.ctx, { ...stubDeps(brokenHarness.ctx), rest });
+    const handle = await adapter.startTaskStream({
+      chatId: "D0DIRECT",
+      threadId: "1700000000.000100",
+      title: "Working...",
+    });
+    await adapter.updateTaskStream(handle.streamId, {
+      title: "Working (0/1) · 2s",
+      tasks: [{ id: "tool:1", title: "Read a.ts", status: "in_progress" }],
+    });
+    const done = await adapter.finishTaskStream(handle.streamId, {
+      title: "Completed 1 step · 5s",
+      markdownText: "Recovered answer",
+    });
+    assert.equal(done.messageId, "1700000200.000100");
+    assert.equal(calls.filter((c) => c.method === "chat.postMessage").length, 1);
+  } finally {
+    brokenHarness.cleanup();
   }
 });
