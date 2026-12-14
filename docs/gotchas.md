@@ -166,6 +166,16 @@ net.setDefaultAutoSelectFamily(false);
 - **根因**：旧逻辑只要同 `conversationKey` 出现后继 Job 就把前序 `followup` 置 `null`，而新 Job 的 `followup` 只从自身 `after` 游标开始且初始 `pendingTasks: []`；若新 Job 本轮无新 `bg_run`，首次 5s 轮询即判定 `finished = true` 关闭 watcher，前序仍在运行的定时任务随之失联。
 - **修复**：保持每会话最多单活跃 watcher 的不变量；同会话同 `agentId` 的新消息完成首轮投递（`completeDelivery`）时，先将前序 `followup` 追平至新消息的 `after` 游标（防止 5s 轮询窗口期漏扫刚启动的 `bg_run`），再将其未消费的 `pendingTasks` 交接给新 Job 的 `followup` 并原子清空旧 `followup`。不向 Agent 派发消息的纯 `!m` 命令及派发前校验失败的请求不打断现有 `followup`。
 
+### 8.1 Slack 原生卡片未显示后台通知，通知附近的阶段正文遗漏
+
+**现象**：Pi 和 Paseo 时间线都已记录到期通知，但 Slack 卡片只保留启动阶段；完成过快时，待发的原轮阶段也可能消失。自动续跑有多段输出时，旧回发只取最后一条。
+
+**根因**：同一次快照扫到唤醒通知就整体返回空，误丢边界前的数据；后台 watcher 仍走纯文本最终回复。若续跑先结束，agent 的 `lastMessage` 还可能指向续跑而不是原轮。
+
+**修复**：原轮保留通知前已确认归属的步骤和正文，不把通知后内容混入原卡片。Slack watcher 在续跑结束后按合成通知、任务 ID 与 turn 划分范围，在同一 thread 新开原生卡片，显示终态、退出码及按顺序聚合的阶段/最终正文；无正文时也显示通知。原生流出错时保留通知和正文的文本回退。不重放历史已投递通知，发送结果不确定时仍不盲目重发。
+
+**验证**：`tests/task-stream-bridge.test.ts` 模拟原轮停流前任务已完成、正文片段跨工具、无正文的失败、多后台任务、他会话隔离、原生流开始/收口故障与防重。测试 teardown 在删除临时目录前必须等 `adapter.stop()` 排空 Slack 自身状态写链；仅等 Bridge 的 StateStore 不够，可能遇到 `ENOTEMPTY`。REST-only 夹具不调用 `start()`，停止时也不能让尚无人等待的 ready promise 产生未处理拒绝。
+
 ## 9. Slack 已重连但管理页持续显示退避
 
 **现象**：Slack 周期性断开后可恢复收发，管理面 ready/running 却一直为 false，旧 lastError 不消失。

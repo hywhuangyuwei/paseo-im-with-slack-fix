@@ -24,6 +24,23 @@ const row = (seq: number, item: object, seqEnd = seq): StageEntry => ({
   item,
   turnId: "turn-1",
 });
+const wakeup = (seq: number, taskId: string, status = "completed"): StageEntry => ({
+  ...row(seq, {
+    type: "tool_call", name: "background-task-notification", status,
+    metadata: { synthetic: true, customType: "background-task-notification", details: {
+      id: taskId, name: "Sleep ten seconds", status, exitCode: status === "completed" ? 0 : 1,
+      triggerOnCompletion: true, output: "private stdout",
+    } },
+  }),
+  turnId: `autonomous-${taskId}`,
+});
+const launch = (seq: number, taskId: string) => row(seq, {
+  type: "tool_call", name: "bg_run", callId: `launch-${taskId}`, status: "completed",
+  detail: { output: { details: { task: { id: taskId, notifyOnCompletion: true, triggerOnCompletion: true } } } },
+});
+const answerRow = (seq: number, id: string, text: string, turnId = "turn-1"): StageEntry => ({
+  ...row(seq, { type: "assistant_message", messageId: id, text }), turnId,
+});
 
 async function eventually(check: () => boolean) {
   for (let i = 0; i < 1000; i += 1) {
@@ -100,6 +117,8 @@ async function fixture(
   };
 
   const rest = async (method: string, body: Record<string, unknown> = {}): Promise<SlackRestResponse> => {
+    if (method === "auth.test") return { ok: true, team_id: "T_TEST", user_id: "U_BOT" };
+    if (method === "apps.connections.open") return { ok: true, url: "wss://socket.test/" };
     const call = { method, body: structuredClone(body) };
     calls.push(call);
     const override = options.restOverride?.(call);
@@ -121,12 +140,17 @@ async function fixture(
 
   const adapter = createAdapter(adapterCtx, {
     rest,
-    openSocket: () => {
-      throw new Error("unused");
-    },
+    openSocket: () => ({
+      addEventListener(type, listener) {
+        if (type === "message") queueMicrotask(() => listener({ data: '{"type":"hello"}' }));
+      },
+      send() {},
+      close() {},
+    }),
     downloadFile: async () => "",
     uploadBytes: async () => ({ status: 200 }),
   });
+  await adapter.start();
 
   const agent = {
     id: "agent-1",
@@ -219,6 +243,7 @@ async function fixture(
       track: (id) => deferredTracked.push(id),
       resolve: (id) => deferredResolved.push(id),
     },
+    followups: { track() {} },
     signal: controller.signal,
     log() {},
   };
@@ -252,6 +277,7 @@ async function fixture(
     await queue.idle();
     await state.drain();
     controller.abort();
+    await adapter.stop(); // drains Slack's own state write chain
     t.mock.timers.reset();
     await rm(root, { recursive: true, force: true });
   });
@@ -412,6 +438,97 @@ test("阶段性回复与原生任务流衔接：阶段封口卡片 #1 并带阶�
     { type: "markdown_text", text: "测试全绿！" },
   ]);
   assert.equal(h.state.job("1700000000.000100")?.reaction, "done");
+});
+
+test("快速后台完成：原轮阶段不丢，所属通知、续跑分段与终稿回到同一 thread 且不重发", async (t) => {
+  const h = await fixture(t);
+  const jobId = "1700000000.000100";
+  const turn = "autonomous-task-1";
+  await h.sendUser("后台休眠后汇报时间");
+  await h.waitDispatched();
+  h.rows.push(
+    answerRow(2, "stage", "我先启动任务"),
+    launch(3, "task-1"),
+    answerRow(4, "initial", "任务已启动"),
+    wakeup(5, "task-1"),
+    answerRow(6, "checking", "我来读取时间：", turn),
+    { ...row(7, { type: "tool_call", name: "bg_logs", callId: "logs", status: "completed" }), turnId: turn },
+    answerRow(8, "checking", "已获取", turn),
+    answerRow(9, "final", "休眠了十秒", turn),
+    answerRow(10, "private", "不属于后台通知的正文", "unrelated-turn"),
+  );
+  // The notification was already in the final snapshot and waitForFinish
+  // returned the wrong turn's agent-wide last message.
+  await h.resolveTurn({ status: "idle", lastMessage: "休眠了十秒" });
+  assert.equal(h.state.job(jobId)?.answer, "任务已启动");
+  assert.equal(await h.bridge.resumeFollowup(jobId), true);
+  const starts = h.calls.filter((call) => call.method === "chat.startStream");
+  assert.equal(starts.length, 4);
+  assert.ok(starts.every((call) => call.body.thread_ts === jobId && call.body.task_display_mode === "plan"));
+  const stops = h.calls.filter((call) => call.method === "chat.stopStream");
+  const cardChunks = stops.map((call) => call.body.chunks as { type: string; text?: string; title?: string; output?: string }[]);
+  assert.deepEqual(cardChunks.map((chunks) => chunks.filter((c) => c.type === "markdown_text").map((c) => c.text)), [
+    ["我先启动任务"], ["任务已启动"], ["我来读取时间：已获取"], ["休眠了十秒"],
+  ]);
+  assert.deepEqual(cardChunks[2]![0], {
+    type: "task_update", id: "background:task-1", title: "Background task completed: Sleep ten seconds", status: "complete", output: "exit code 0",
+  });
+  assert.equal(cardChunks.flat().filter((c) => c.title === "Run bg_logs").length, 1);
+  assert.doesNotMatch(JSON.stringify(h.calls), /private stdout|不属于后台通知/);
+  assert.equal(await h.bridge.resumeFollowup(jobId), true);
+  assert.equal(h.calls.filter((call) => call.method === "chat.startStream").length, 4);
+});
+
+test("后台任务卡片：两个不同的到期通知逐个呈现，无正文的失败也有卡片", async (t) => {
+  const h = await fixture(t);
+  const jobId = "1700000000.000100";
+  await h.sendUser("后台启动两个任务");
+  await h.waitDispatched();
+  h.rows.push(launch(2, "first"), launch(3, "second"), answerRow(4, "initial", "都已启动"));
+  await h.resolveTurn({ status: "idle", lastMessage: "都已启动" });
+  assert.equal(await h.bridge.resumeFollowup(jobId), false);
+  h.rows.push(wakeup(5, "first"), answerRow(6, "final", "第一项完成", "autonomous-first"), wakeup(7, "second", "failed"));
+  assert.equal(await h.bridge.resumeFollowup(jobId), true);
+  const stops = h.calls.filter((call) => call.method === "chat.stopStream").slice(1);
+  assert.equal(stops.length, 2);
+  assert.match(JSON.stringify(stops[0]), /第一项完成/);
+  assert.deepEqual(stops[1]?.body.chunks, [
+    { type: "task_update", id: "background:second", title: "Background task failed: Sleep ten seconds", status: "error", output: "exit code 1" },
+  ]);
+});
+
+test("后台通知在无法启动或收口原生流时仍显示通知和正文", async (t) => {
+  for (const method of ["chat.startStream", "chat.stopStream"]) {
+    await t.test(method, async (t) => {
+      let waking = false;
+      const h = await fixture(t, { restOverride: (call) => waking && call.method === method
+        ? new SlackApiError("synthetic stream failure", { providerCode: "feature_not_enabled" }) : undefined });
+      const jobId = "1700000000.000100";
+      await h.sendUser("后台启动测试");
+      await h.waitDispatched();
+      h.rows.push(launch(2, "task-1"), answerRow(3, "initial", "已启动"));
+      await h.resolveTurn({ status: "idle", lastMessage: "已启动" });
+      waking = true;
+      h.rows.push(wakeup(4, "task-1"), answerRow(5, "report", "后台报告", "autonomous-task-1"));
+      assert.equal(await h.bridge.resumeFollowup(jobId), true);
+      const fallback = h.calls.filter((call) => call.method === "chat.postMessage" || call.method === "chat.update");
+      assert.equal(fallback.filter((call) => String(call.body.text).includes("后台报告")).length, 1);
+      assert.match(String(fallback.at(-1)?.body.text), /Background task completed: Sleep ten seconds \(exit code 0\)[\s\S]*后台报告/);
+    });
+  }
+});
+
+test("未归属的通知不启动卡片或转发正文", async (t) => {
+  const h = await fixture(t);
+  const jobId = "1700000000.000100";
+  await h.sendUser("后台启动归属测试");
+  await h.waitDispatched();
+  h.rows.push(launch(2, "owned"), answerRow(3, "initial", "已启动"));
+  await h.resolveTurn({ status: "idle", lastMessage: "已启动" });
+  h.rows.push(wakeup(4, "unowned"), answerRow(5, "private", "其他对话正文", "autonomous-unowned"));
+  assert.equal(await h.bridge.resumeFollowup(jobId), true);
+  assert.equal(h.calls.filter((call) => call.method === "chat.startStream").length, 1);
+  assert.doesNotMatch(JSON.stringify(h.calls), /其他对话正文/);
 });
 
 test("任务失败时：运行中步骤标 error 并收口任务流，Emoji 从 eyes 换成 x", async (t) => {

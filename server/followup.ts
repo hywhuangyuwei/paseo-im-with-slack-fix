@@ -1,11 +1,31 @@
 import type { Job } from "./state-store.ts";
+import type { StageEntry } from "./staged-replies.ts";
 
 type Watch = NonNullable<Job["followup"]>;
-export type FollowupEntry = {
-  seqStart: number;
-  seqEnd: number;
-  item: unknown;
-};
+export type FollowupEntry = StageEntry;
+
+export interface BackgroundWakeup {
+  task: { id: string; name: unknown; status: unknown; exitCode: unknown };
+  toolStatus: unknown;
+}
+
+export interface FollowupSegment {
+  wakeups: BackgroundWakeup[];
+  entries: StageEntry[];
+  turnId?: string;
+}
+
+function backgroundWakeup(item: Record<string, unknown>): BackgroundWakeup | undefined {
+  if (item.type !== "tool_call" || item.name !== "background-task-notification") return undefined;
+  const metadata = record(item.metadata);
+  const task = record(metadata?.details);
+  if (metadata?.synthetic !== true || metadata.customType !== "background-task-notification"
+    || task?.triggerOnCompletion !== true || typeof task.id !== "string") return undefined;
+  return {
+    task: { id: task.id, name: task.name, status: task.status, exitCode: task.exitCode },
+    toolStatus: item.status,
+  };
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -14,7 +34,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 /** Interpret only Paseo's Pi projection of a background launch/notification.
  * Never infer ownership from a message's text or the most recent agent output. */
-export function advanceFollowup(watch: Watch, entries: FollowupEntry[], identity: string): "ok" | "superseded" {
+export function advanceFollowup(
+  watch: Watch, entries: FollowupEntry[], identity: string, segments?: FollowupSegment[],
+): "ok" | "superseded" {
   for (const entry of entries) {
     const item = record(entry.item);
     if (!item) continue;
@@ -28,16 +50,28 @@ export function advanceFollowup(watch: Watch, entries: FollowupEntry[], identity
       }
       continue;
     }
+    const wakeup = backgroundWakeup(item);
     if (!watch.originSeen) {
-      if (item.type === "tool_call" && item.name === "background-task-notification") {
-        const metadata = record(item.metadata);
-        const task = record(metadata?.details);
-        if (metadata?.synthetic === true && metadata.customType === "background-task-notification"
-          && task?.triggerOnCompletion === true && typeof task.id === "string") {
-          watch.pendingTasks = watch.pendingTasks.filter((id) => id !== task.id);
-        }
-      }
+      if (wakeup) watch.pendingTasks = watch.pendingTasks.filter((id) => id !== wakeup.task.id);
       continue;
+    }
+    const current = segments?.at(-1);
+    if (wakeup) {
+      // A synthetic notification still needs a launch owned by this IM job.
+      if (!watch.pendingTasks.includes(wakeup.task.id)) return "superseded";
+      watch.pendingTasks = watch.pendingTasks.filter((id) => id !== wakeup.task.id);
+      watch.waitingForReply = true;
+      watch.candidate = null;
+      if (current && entry.turnId && current.turnId === entry.turnId) current.wakeups.push(wakeup);
+      else segments?.push({ wakeups: [wakeup], entries: [], turnId: entry.turnId });
+      continue;
+    }
+    if (current) {
+      // Ignore other turns even if they have no visible user_message. Never
+      // fold their replies/tools into this notification or track their launches.
+      if (current.turnId && entry.turnId !== current.turnId) continue;
+      if (item.type === "tool_call" && item.name === "background-task-notification") continue;
+      current.entries.push(entry);
     }
     if (item.type === "tool_call") {
       const detail = record(item.detail);
@@ -49,18 +83,6 @@ export function advanceFollowup(watch: Watch, entries: FollowupEntry[], identity
           && !watch.pendingTasks.includes(task.id)) {
           if (task.id.length > 256 || watch.pendingTasks.length >= 100) return "superseded";
           watch.pendingTasks.push(task.id);
-        }
-      } else if (item.name === "background-task-notification") {
-        const metadata = record(item.metadata);
-        const task = record(metadata?.details);
-        if (metadata?.synthetic === true && metadata.customType === "background-task-notification"
-          && task?.triggerOnCompletion === true) {
-          // Another autonomous wakeup can produce its own answer without a
-          // user_message. Do not mistake that answer for this job's result.
-          if (typeof task.id !== "string" || !watch.pendingTasks.includes(task.id)) return "superseded";
-          watch.pendingTasks = watch.pendingTasks.filter((id) => id !== task.id);
-          watch.waitingForReply = true;
-          watch.candidate = null;
         }
       }
       continue;

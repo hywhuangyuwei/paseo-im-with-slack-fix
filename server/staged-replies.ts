@@ -17,8 +17,10 @@ export interface StagedReply {
 export function collectStagedReplies(entries: StageEntry[], identity: string): {
   stages: StagedReply[];
   last: StagedReply | null;
+  wakeupBoundary?: true;
 } | null {
   let originSeen = false;
+  let wakeupBoundary: true | undefined;
   let turnId: string | undefined;
   let candidate: (StagedReply & { end: number }) | null = null;
   let last: StagedReply | null = null;
@@ -37,9 +39,11 @@ export function collectStagedReplies(entries: StageEntry[], identity: string): {
       continue;
     }
     if (!originSeen) continue;
-    // Background wakeups have their own ownership machinery in followup.ts.
-    // Never forward their output as part of this still-active dispatch.
-    if (item.type === "tool_call" && item.name === "background-task-notification") return null;
+    // Keep the proven prefix, but leave the wakeup and its output to followup.ts.
+    if (item.type === "tool_call" && item.name === "background-task-notification") {
+      wakeupBoundary = true;
+      break;
+    }
     if (turnId && entry.turnId && entry.turnId !== turnId) return null;
     if (item.type === "assistant_message" && typeof item.text === "string" && item.text.length) {
       const text = item.text.trim();
@@ -61,5 +65,21 @@ export function collectStagedReplies(entries: StageEntry[], identity: string): {
       seal();
     }
   }
-  return originSeen ? { stages, last } : null;
+  return originSeen ? { stages, last, ...(wakeupBoundary && { wakeupBoundary }) } : null;
+}
+
+/** The watcher already isolated this completed turn. Unlike a live scan, it
+ * can collect every model message, including fragments separated by tools. */
+export function collectSettledReplies(entries: StageEntry[]): StagedReply[] {
+  const messages = new Map<string, string>();
+  for (const entry of entries) {
+    const item = entry.item as { type?: string; messageId?: string; text?: string } | null;
+    if (item?.type !== "assistant_message" || typeof item.messageId !== "string" ||
+      !item.messageId || item.messageId.length > 256 || typeof item.text !== "string") continue;
+    messages.set(item.messageId, (messages.get(item.messageId) ?? "") + item.text);
+  }
+  return [...messages].flatMap(([id, raw]) => {
+    const text = raw.trim();
+    return text && text.length <= 200_000 ? [{ id, text }] : [];
+  });
 }

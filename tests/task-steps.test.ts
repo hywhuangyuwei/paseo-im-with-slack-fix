@@ -29,7 +29,7 @@ test("collectTaskSteps: maps typed tool details in concise native English withou
       error: null,
       detail: {
         type: "read",
-        filePath: "/home/ubuntu/workspace/project/server/bridge.ts",
+        filePath: "/example/workspace/project/server/bridge.ts",
         offset: 10,
         limit: 50,
         content: "SECRET_FILE_BODY_SHOULD_NOT_APPEAR\nline 2\nline 3\n",
@@ -250,12 +250,13 @@ test("collectTaskSteps: enforces identity/turn isolation and supports after mode
     collectTaskSteps([origin, row(2, { type: "user_message", messageId: "other" })], { identity: "origin" }),
     null,
   );
-  assert.equal(
-    collectTaskSteps([origin, row(2, { type: "tool_call", name: "background-task-notification", status: "completed" })], {
-      identity: "origin",
-    }),
-    null,
-  );
+  const beforeWakeup = collectTaskSteps([
+    origin,
+    row(2, { type: "tool_call", name: "bash", callId: "original", status: "completed" }),
+    row(3, { type: "tool_call", name: "background-task-notification", status: "completed" }),
+    row(4, { type: "tool_call", name: "bash", callId: "wakeup", status: "completed" }),
+  ], { identity: "origin" });
+  assert.deepEqual(beforeWakeup?.steps.map((step) => step.id), ["tool:original"]);
   assert.equal(
     collectTaskSteps([origin, row(2, { type: "tool_call", callId: "c1", name: "bash", status: "running" }, 2, "turn-2")], {
       identity: "origin",

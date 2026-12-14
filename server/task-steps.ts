@@ -3,6 +3,7 @@
  * native English and avoid exposing large raw file/stdout payloads. */
 import type { TaskStepStatus, TaskStepUpdate } from "./channels/types.ts";
 import type { StageEntry } from "./staged-replies.ts";
+import type { BackgroundWakeup } from "./followup.ts";
 
 export interface TrackedTaskStep extends TaskStepUpdate {
   seqStart: number;
@@ -330,7 +331,8 @@ export function collectTaskSteps(
       continue;
     }
     if (!originSeen) continue;
-    if (type === "tool_call" && item.name === "background-task-notification") return null;
+    // The notification starts a separate wakeup. Keep this turn's steps.
+    if (type === "tool_call" && item.name === "background-task-notification") break;
     if (turnId && entry.turnId && entry.turnId !== turnId) return null;
 
     if (type === "reasoning") {
@@ -432,6 +434,29 @@ export function collectTaskSteps(
   if (!originSeen) return null;
   const steps = [...stepsById.values()].sort((a, b) => a.seqStart - b.seqStart);
   return { steps, stageEndSeqs, activity, generatingReply };
+}
+
+/** Render only bounded, structured terminal metadata, not the notification's
+ * raw prompt, stdout, filesystem path or delegate answer. */
+export function describeBackgroundWakeup(wakeup: BackgroundWakeup): TaskStepUpdate {
+  const status = wakeup.task.status;
+  const outcome = status === "failed" ? "failed"
+    : status === "killed" ? "stopped"
+    : status === "canceled" ? "canceled"
+    : status === "completed" ? "completed" : "finished";
+  const name = asString(wakeup.task.name);
+  const title = compactLine(
+    name ? `Background task ${outcome}: ${name}` : `Background task ${outcome}`,
+    MAX_TITLE_CHARS,
+  );
+  const exitCode = asNumber(wakeup.task.exitCode);
+  return {
+    id: `background:${sanitizeId(wakeup.task.id)}`,
+    title,
+    status: wakeup.toolStatus === "failed" || wakeup.toolStatus === "canceled"
+      || outcome === "failed" || outcome === "stopped" || outcome === "canceled" ? "error" : "complete",
+    ...(exitCode !== undefined && { output: `exit code ${exitCode}` }),
+  };
 }
 
 export function sliceStepsForWindow(

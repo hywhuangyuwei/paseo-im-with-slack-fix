@@ -813,6 +813,8 @@ export class SlackAdapter implements ChannelAdapter {
     this.#streams.clear();
     this.#taskStreams.clear();
     this.#stoppedGate.resolve();
+    // start() might not have reached the readiness await yet (or ever run).
+    void this.#ready.promise.catch(() => {});
     this.#ready.reject(new Error("Slack 适配器已停止"));
     // 停止前把 seen/own 状态落盘，保证重启后去重仍生效
     try {
@@ -1853,15 +1855,16 @@ export class SlackAdapter implements ChannelAdapter {
     const rawChunks = rawMarkdown ? splitMrkdwnChunks(rawMarkdown, MAX_CHUNK_CHARS) : [];
     const rawFirst = rawChunks[0];
     const restChunks = rawChunks.slice(1);
+    const fallbackChunks = params.fallbackText?.trim() ? splitMrkdwnChunks(params.fallbackText, MAX_CHUNK_CHARS) : rawChunks;
 
     if (stream.fallback) {
-      const finalText = rawFirst ?? params.fallbackText;
+      const [finalText, ...remaining] = rawFirst ? rawChunks : fallbackChunks;
       if (finalText) {
         await this.#updateMessage(stream.currentTs, stream.channel, finalText);
       }
       this.#rememberOwn(stream.currentTs);
       if (stream.threadId) this.#rememberThread(stream.channel, stream.threadId);
-      for (const chunk of restChunks) {
+      for (const chunk of remaining) {
         const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
         if (id) this.#rememberOwn(id);
       }
@@ -1870,7 +1873,7 @@ export class SlackAdapter implements ChannelAdapter {
 
     if (stream.broken) {
       let firstPosted: string | undefined;
-      for (const chunk of rawChunks) {
+      for (const chunk of fallbackChunks) {
         const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
         if (id) {
           firstPosted ??= id;
@@ -1932,7 +1935,7 @@ export class SlackAdapter implements ChannelAdapter {
         await this.#stopStreamQuiet(stream.currentTs, stream.channel);
       }
       let firstPosted: string | undefined;
-      for (const chunk of rawChunks) {
+      for (const chunk of fallbackChunks) {
         const id = await this.#postMessage(stream.channel, stream.threadId, chunk);
         if (id) {
           firstPosted ??= id;

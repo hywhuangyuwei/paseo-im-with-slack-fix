@@ -31,11 +31,12 @@ import {
   resolveTargetModel,
 } from "./model-command.ts";
 import type { Job, StateStore } from "./state-store.ts";
-import { advanceFollowup } from "./followup.ts";
+import { advanceFollowup, type FollowupSegment } from "./followup.ts";
 import { parseDetachCommand } from "./handoff.ts";
-import { collectStagedReplies, type StageEntry } from "./staged-replies.ts";
+import { collectSettledReplies, collectStagedReplies, type StageEntry } from "./staged-replies.ts";
 import {
   collectTaskSteps,
+  describeBackgroundWakeup,
   finalizeSteps,
   formatPlanTitle,
   sliceStepsForWindow,
@@ -56,6 +57,8 @@ interface TaskProgressTracker {
 
 interface TurnSyncResult {
   duplicate: boolean;
+  // A fast wakeup may have overtaken the agent-wide lastMessage.
+  originalAnswer?: string | null;
   tasks: TaskStepUpdate[];
   generatingReply: boolean;
   activity?: string;
@@ -419,7 +422,8 @@ export class Bridge {
         !job.stagedReplies?.sending,
     );
     const wantsSteps = sink.usesNativeTaskStream;
-    if (!canStage && !wantsSteps) return empty;
+    const needsOriginalAnswer = answer !== undefined && !job.questionReply && !job.handoff;
+    if (!canStage && !wantsSteps && !needsOriginalAnswer) return empty;
 
     const entries = await this.scanTurnEntries(job);
     if (!entries) return empty;
@@ -429,9 +433,10 @@ export class Bridge {
       ? collectTaskSteps(entries, { identity, mode: job.handoff ? "after" : "identity" })
       : null;
 
+    const snapshot = canStage || needsOriginalAnswer ? collectStagedReplies(entries, identity) : null;
+    const originalAnswer = snapshot?.wakeupBoundary ? snapshot.last?.text ?? null : undefined;
     let duplicate = false;
     if (canStage) {
-      const snapshot = collectStagedReplies(entries, identity);
       if (snapshot) {
         const recorded = structuredClone(
           job.stagedReplies ?? { delivered: [], last: null, sending: null, uncertain: false },
@@ -479,7 +484,7 @@ export class Bridge {
               "warn",
               `阶段回复投递状态不确定，停止阶段重发但保留最终回复：${(error as Error).message}`,
             );
-            return empty;
+            return { ...empty, originalAnswer };
           }
           recorded.delivered.push(stage.id);
           recorded.last = stage;
@@ -494,12 +499,13 @@ export class Bridge {
         }
         // A tool-only ending may leave lastMessage equal to an already delivered
         // stage. Close the trailing clock, don't emit that same message twice.
+        const turnAnswer = originalAnswer === undefined ? answer : originalAnswer;
         duplicate = Boolean(
-          answer &&
+          turnAnswer &&
             snapshot.last &&
             recorded.last?.id === snapshot.last.id &&
-            recorded.last.text === answer &&
-            snapshot.last.text === answer,
+            recorded.last.text === turnAnswer &&
+            snapshot.last.text === turnAnswer,
         );
       }
     }
@@ -510,6 +516,7 @@ export class Bridge {
     tracker.lastWindowTasks = tasks;
     return {
       duplicate,
+      originalAnswer,
       tasks,
       generatingReply: stepSnapshot?.generatingReply ?? false,
       activity: stepSnapshot?.activity,
@@ -846,11 +853,13 @@ export class Bridge {
     signal: AbortSignal = this.deps.signal,
   ): Promise<void> {
     const elapsed = () => Math.max(1, Math.round((Date.now() - job.createdAt) / 1000));
-    const sync = await this.syncTurnProgress(job.messageId, sink, elapsed(), tracker, answer).catch(
+    const sync: TurnSyncResult = await this.syncTurnProgress(job.messageId, sink, elapsed(), tracker, answer).catch(
       () => ({ duplicate: false, tasks: tracker.lastWindowTasks, generatingReply: false }),
     );
     signal.throwIfAborted();
-    const text = sync.duplicate ? `✅ 已完成 · ${elapsed()}s` : answer;
+    const completion = `✅ 已完成 · ${elapsed()}s`;
+    const turnAnswer = sync.originalAnswer === undefined ? answer : sync.originalAnswer ?? completion;
+    const text = sync.duplicate ? completion : turnAnswer;
     const adapter = this.deps.adapter();
     const chunks = splitChunks(text, adapter.capabilities.maxChunkChars);
     const finalTasks = finalizeSteps(sync.tasks, "complete");
@@ -877,7 +886,7 @@ export class Bridge {
       });
       if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
     }
-    await this.completeDelivery(job.messageId, answer);
+    await this.completeDelivery(job.messageId, turnAnswer);
     this.deps.deferred.resolve(job.messageId);
   }
 
@@ -1050,6 +1059,8 @@ export class Bridge {
     if (!snapshot || snapshot.agent.archivedAt || snapshot.agent.status === "closed") return close("关联聊天不可用或已关闭");
     if (snapshot.agent.status !== "idle" || snapshot.agent.activeTurn) return false;
 
+    const adapter = this.deps.adapter();
+    const segments: FollowupSegment[] | undefined = adapter.channel === "slack" && adapter.startTaskStream && adapter.finishTaskStream ? [] : undefined;
     // Use endCursor (not max seqEnd): projected tool calls may overlap other
     // entries, and jumping to max seqEnd skips those entries.
     let pages = 0;
@@ -1062,7 +1073,7 @@ export class Bridge {
         return close("时间线已重置或出现缺口");
       }
       const entries = page.entries.filter((entry) => entry.seqStart > previous);
-      if (advanceFollowup(watch, entries, messageIdentity(this.deps.connectionId, job.messageId)) === "superseded") {
+      if (advanceFollowup(watch, entries, messageIdentity(this.deps.connectionId, job.messageId), segments) === "superseded") {
         return close("时间线出现新的用户输入或无法关联的自动唤醒");
       }
       if (page.endCursor && page.endCursor.seq > previous) watch.cursor = page.endCursor;
@@ -1090,12 +1101,13 @@ export class Bridge {
       }
       return true;
     }
-    if (watch.candidate?.text === watch.lastAnswer) {
+    const hasCards = Boolean(segments?.length);
+    if (!hasCards && watch.candidate?.text === watch.lastAnswer) {
       watch.candidate = null;
       watch.waitingForReply = false;
     }
     const candidate = watch.candidate;
-    if (!candidate) {
+    if (!candidate && !hasCards) {
       const finished = !watch.pendingTasks.length && !watch.waitingForReply;
       await state.mutate((draft) => {
         const current = draft.jobs[jobId];
@@ -1107,16 +1119,13 @@ export class Bridge {
     // Persist an in-flight marker *before* any external side effect. On a
     // crash or ambiguous transport error, prefer manual reconciliation to a
     // potentially duplicated multi-chunk message.
-    watch.sending = candidate.id;
+    watch.sending = candidate?.id ?? `wakeup:${watch.cursor.seq}`;
     await state.mutate((draft) => { if (draft.jobs[jobId]) draft.jobs[jobId]!.followup = watch; });
     try {
-      for (const chunk of splitChunks(candidate.text, this.deps.adapter().capabilities.maxChunkChars)) {
-        signal.throwIfAborted();
-        const sent = await this.deps.adapter().sendText({
-          chatId: job.chatId, threadId: job.threadId ?? undefined, text: chunk,
-          replyToId: job.messageId,
-        });
-        if (sent.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
+      if (segments?.length) {
+        for (const segment of segments) await this.deliverFollowupSegment(job, adapter, segment);
+      } else if (candidate) {
+        await this.sendFollowupText(job, adapter, candidate.text);
       }
     } catch (error) {
       await state.mutate((draft) => {
@@ -1127,7 +1136,7 @@ export class Bridge {
       return true;
     }
     watch.sending = null;
-    watch.lastAnswer = candidate.text;
+    if (candidate) watch.lastAnswer = candidate.text;
     watch.candidate = null;
     watch.waitingForReply = false;
     const finished = watch.pendingTasks.length === 0;
@@ -1136,6 +1145,58 @@ export class Bridge {
       if (current) current.followup = finished ? null : watch;
     });
     return finished;
+  }
+
+  private async sendFollowupText(job: Job, adapter: ChannelAdapter, text: string): Promise<void> {
+    for (const chunk of splitChunks(text, adapter.capabilities.maxChunkChars)) {
+      this.deps.signal.throwIfAborted();
+      const sent = await adapter.sendText({
+        chatId: job.chatId, threadId: job.threadId ?? undefined, text: chunk, replyToId: job.messageId,
+      });
+      if (sent.uncertain) throw new Error("后台续跑发送状态不确定");
+      if (sent.messageId) adapter.rememberOwnMessage?.(sent.messageId);
+    }
+  }
+
+  /** Render a settled wakeup. Preserve each assistant stage in order, and
+   * show the terminal notification even if the model produced no prose. */
+  private async deliverFollowupSegment(job: Job, adapter: ChannelAdapter, segment: FollowupSegment): Promise<void> {
+    const messages = collectSettledReplies(segment.entries);
+    const steps = collectTaskSteps(segment.entries, { mode: "after" });
+    const notices = segment.wakeups.map(describeBackgroundWakeup);
+    const noticeText = notices.map(({ title, output }) => output ? `${title} (${output})` : title).join("\n");
+    let boundary = 0;
+    // If tools ran after the last model message, keep them on its card too.
+    for (let i = 0; i < Math.max(1, messages.length); i += 1) {
+      const message = messages[i];
+      const end = i + 1 < messages.length && message ? steps?.stageEndSeqs.get(message.id) : undefined;
+      const tasks = [
+        ...(i === 0 ? notices : []),
+        ...finalizeSteps(sliceStepsForWindow(steps?.steps ?? [], boundary, end), "complete"),
+      ];
+      if (end !== undefined) boundary = end;
+      const text = message?.text ?? "";
+      const fallback = [i === 0 ? noticeText : "", text].filter(Boolean).join("\n\n");
+      if (!fallback) continue;
+      this.deps.signal.throwIfAborted();
+      const title = i === 0 ? "Background task update" : "Background task follow-up";
+      const stream = await adapter.startTaskStream!({
+        chatId: job.chatId, threadId: job.threadId ?? job.messageId, recipientUserId: job.senderId, title,
+      }).catch((error: Error) => {
+        // No prose has been sent at this point; it is safe to fall back.
+        this.deps.log("warn", `后台续跑任务卡片启动失败，改用普通消息：${error.message}`);
+        return null;
+      });
+      if (!stream) {
+        await this.sendFollowupText(job, adapter, fallback);
+        continue;
+      }
+      await adapter.finishTaskStream!(stream.streamId, {
+        tasks,
+        markdownText: stream.fallback ? undefined : text,
+        fallbackText: fallback,
+      });
+    }
   }
 
   private async setDefaultModel(job: Job, query: string, body: string): Promise<string> {

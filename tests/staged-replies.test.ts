@@ -36,11 +36,14 @@ test("阶段识别：同一模型消息被 reasoning/旧工具更新分成多行
   assert.deepEqual(collectStagedReplies(rows, "origin"), { stages: [{ id: "a", text: "前半段\n后半段" }], last: { id: "b", text: "最终回复" } });
 });
 
-test("阶段识别：clientMessageId 可关联原输入；无原输入、新用户/自动唤醒/异轮输出一律不转发", () => {
+test("阶段识别：clientMessageId 关联原输入；通知只截断后缀，不丢已封存的原轮正文", () => {
   const rows = [origin, reply(2, "a", "先检查"), tool(3)];
   assert.equal(collectStagedReplies(rows.slice(1), "origin"), null);
   assert.equal(collectStagedReplies([...rows, row(4, { type: "user_message", messageId: "other" })], "origin"), null);
-  assert.equal(collectStagedReplies([...rows, row(4, { type: "tool_call", name: "background-task-notification" })], "origin"), null);
+  assert.deepEqual(collectStagedReplies([
+    ...rows, reply(4, "b", "原轮最终回复"), row(5, { type: "tool_call", name: "background-task-notification" }),
+    reply(6, "c", "续跑私有正文"),
+  ], "origin"), { stages: [{ id: "a", text: "先检查" }], last: { id: "b", text: "原轮最终回复" }, wakeupBoundary: true });
   assert.equal(collectStagedReplies([...rows, { ...reply(4, "b", "other turn"), turnId: "turn-2" }], "origin"), null);
   assert.equal(collectStagedReplies([{ ...origin, item: { type: "user_message", clientMessageId: "origin" } }, ...rows.slice(1)], "origin")?.stages.length, 1);
 });

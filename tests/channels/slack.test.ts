@@ -3,12 +3,13 @@
  * 全部走 fake 传输（deps 注入），无真实网络。 */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { mock, test } from "node:test";
 import { createFileDownloader, createRestClient, SlackApiError, socketEventData, validateHttpsFileUrl, validateSocketUrl } from "../../server/channels/slack/api.ts";
 import {
-  createAdapter,
+  createAdapter as createSlackAdapter,
   definition,
   SLACK_TASK_STREAM_MAX_AGE_MS,
   SLACK_TASK_STREAM_MAX_TASKS,
@@ -142,7 +143,15 @@ interface Harness {
   emitted: unknown[];
   errors: Error[];
   logs: string[];
-  cleanup(): void;
+  cleanup(): Promise<void>;
+}
+
+const cleanupAdapters = new WeakMap<AbortSignal, Set<SlackAdapter>>();
+
+function createAdapter(...args: Parameters<typeof createSlackAdapter>): SlackAdapter {
+  const adapter = createSlackAdapter(...args);
+  cleanupAdapters.get(args[0].signal)?.add(adapter);
+  return adapter;
 }
 
 function makeHarness(): Harness {
@@ -153,6 +162,8 @@ function makeHarness(): Harness {
   const errors: Error[] = [];
   const logs: string[] = [];
   const controller = new AbortController();
+  const adapters = new Set<SlackAdapter>();
+  cleanupAdapters.set(controller.signal, adapters);
   const ctx: AdapterContext<SlackConnection> = {
     connectionId: UUID,
     config: slackConfig(),
@@ -175,7 +186,12 @@ function makeHarness(): Harness {
     emitted,
     errors,
     logs,
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    cleanup: async () => {
+      controller.abort();
+      for (const adapter of adapters) await adapter.stop();
+      cleanupAdapters.delete(controller.signal);
+      await rm(dir, { recursive: true, force: true });
+    },
   };
 }
 
@@ -575,7 +591,7 @@ test("Channel thread：顶层 @bot 自动开启 thread，后续在同 thread 内
     assert.equal(followUp.trigger.replyToBot, true);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -689,7 +705,7 @@ test("DM thread：私聊直接发送顶层消息自动开启新 thread，thread 
     assert.notEqual(dmRoot2.threadId, dmRoot1.threadId);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -708,7 +724,7 @@ test("start：缺失/格式错误的凭据给出可执行中文提示", async ()
     };
     await assert.rejects(() => createAdapter(badApp, stubDeps(badApp)).start(), /xapp-/);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -734,7 +750,7 @@ test("start：auth.test invalid_auth → UserFacingError", async () => {
       (error: unknown) => error instanceof Error && /Bot Token/.test(error.message),
     );
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -747,7 +763,7 @@ test("start：auth.test 身份与连接配置不一致 → UserFacingError", asy
       /不一致/,
     );
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -763,7 +779,7 @@ test("start：apps.connections.open 返回非 wss 地址 → UserFacingError", a
       /Socket Mode/,
     );
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -781,7 +797,7 @@ test("start：apps.connections.open invalid_auth → App Token 错误提示", as
       /App Token/,
     );
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -801,7 +817,7 @@ test("start：瞬时错误走 onError 退避重试，abort 后退出", async () 
     assert.ok(settled instanceof Error);
     assert.ok(!(settled instanceof UserFacingError), "瞬时错误不应变成凭据错误");
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -855,7 +871,7 @@ test("Socket Mode：hello 就绪、ACK、事件投递、replyToBot、去重持�
     assert.equal(socket.closes.at(-1)?.code, 4000);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -900,7 +916,7 @@ test("Socket Mode：断开后按退避重连，收到 hello 才重新报告就�
     assert.equal(readyCount, 2, "stopped adapters must not report readiness");
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -924,7 +940,7 @@ test("sendText：mrkdwn 渲染、fence 分块、thread_ts 与 messageId", async 
     assert.equal(result.messageId, "1700000000.000001");
     assert.equal(adapter.isOwnMessage("1700000000.000001"), true);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -945,7 +961,7 @@ test("sendText：markdown 被拒时回退纯文本重发", async () => {
     assert.ok((posts[1].body.text as string).includes("https://e.com"));
     assert.equal(result.messageId, "1700000010.000001");
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -965,7 +981,7 @@ test("sendText：sendText 失败抛 UserFacingError；空文本为空操作", as
     );
     assert.deepEqual(await adapter.sendText({ chatId: "C1", text: "   " }), {});
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -988,7 +1004,7 @@ test("stream：startStream → appendStream 增量 → stopStream 终稿", async
     assert.equal(done.messageId, "1700000099.000100");
     await assert.rejects(() => adapter.streamAppend(streamId, "再来"), /不存在/);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1016,7 +1032,7 @@ test("stream：startStream 不可用时回退占位消息 + chat.update", async 
     assert.equal(calls.filter((call) => call.method === "chat.update").length, 2);
     assert.equal(calls.at(-1)?.body.text, "*完成*");
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1043,7 +1059,7 @@ test("stream：startStream 瞬时故障（transport）同样回退占位消息 +
     assert.equal(calls.at(-1)?.body.text, "完成");
     assert.equal(harness.errors.length, 0);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1060,7 +1076,7 @@ test("stream：startStream 非瞬时错误（invalid_auth）仍上抛且不走�
     await assert.rejects(() => adapter.streamStart("C0CHANNEL"), /invalid_auth/);
     assert.equal(calls.filter((call) => call.method === "chat.postMessage").length, 0);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1079,7 +1095,7 @@ test("stream：非前缀状态刷新（⏳ 4s → ⏳ 8s）自动收口原生流
     assert.equal(updates[1]?.body.text, "最终回答");
     assert.equal(calls.filter((call) => call.method === "chat.stopStream").length, 1);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1122,7 +1138,7 @@ test("sendMedia：三步上传（getUploadURLExternal → PUT → completeUpload
     assert.deepEqual(result, {});
     assert.equal(adapter.isOwnMessage("1700000099.000100"), false);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1146,7 +1162,7 @@ test("editMessage：chat.update 且 message_not_modified 视为成功", async ()
     assert.equal(updates.length, 2);
     assert.equal(updates[0].body.text, "*改后*");
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1163,7 +1179,7 @@ test("testConnection：auth.test 结果映射", async () => {
     assert.equal(result.ok, false);
     assert.ok(result.detail?.includes("invalid_auth"));
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1325,7 +1341,7 @@ test("状态文件：重启后 seen 事件去重仍生效", async () => {
     await adapter2.stop();
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1471,7 +1487,7 @@ test("App Home：app_home_opened(tab=home) 调用 views.publish 展示默认与�
     assert.equal(harness.errors.length, 0);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1568,7 +1584,7 @@ test("App Home：modelSummary 异常时回退配置默认模型且单段不超�
     assert.equal(harness.errors.length, 0);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1614,7 +1630,7 @@ test("App Home：views.publish 失败仅记告警日志，不污染连接错误�
     assert.equal(harness.errors.length, 0);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1805,7 +1821,7 @@ test("Dashboard：绑定/广播!refresh/原位更新/频道聊天隔离/解绑�
     await waitFor(() => harness.emitted.length === 1);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -1940,7 +1956,7 @@ test("Dashboard：hello 自动发布、interactive 按钮/下拉改默认模型�
     assert.equal(repostReply.body.thread_ts, "1700000400.000300");
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -2002,7 +2018,7 @@ test("openDirectChat 与 rememberThread：支持主动打开 DM 并标记 thread
     assert.equal(msg.trigger.replyToBot, true);
   } finally {
     await adapter?.stop();
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -2062,7 +2078,7 @@ test("reactions：addReaction 与 removeReaction 支持幂等处理与 missing_s
       name: "eyes",
     });
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -2117,7 +2133,7 @@ test("taskStream：plan 模式启动、去重增量追加、终稿 chunks 合一
       { type: "markdown_text", text: "All checks passed." },
     ]);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 });
 
@@ -2139,7 +2155,7 @@ test("taskStream：无任务直出答复省略空 plan_update；不可用时回�
     const stopCall = calls.find((c) => c.method === "chat.stopStream")!;
     assert.deepEqual(stopCall.body.chunks, [{ type: "markdown_text", text: "2" }]);
   } finally {
-    harness.cleanup();
+    await harness.cleanup();
   }
 
   const fallbackHarness = makeHarness();
@@ -2168,7 +2184,7 @@ test("taskStream：无任务直出答复省略空 plan_update；不可用时回�
     assert.equal(updates[0]!.body.text, "⏳ 5s · Working...");
     assert.equal(updates[1]!.body.text, "最终答案");
   } finally {
-    fallbackHarness.cleanup();
+    await fallbackHarness.cleanup();
   }
 });
 
@@ -2227,7 +2243,7 @@ test("taskStream：超 8.5 分钟或超 48 步自动切流，append 失败时终
     assert.equal(done.messageId, "1700000103.000100");
   } finally {
     t.mock.timers.reset();
-    harness.cleanup();
+    await harness.cleanup();
   }
 
   // 3. Broken appendStream falls back to postMessage on finish.
@@ -2259,6 +2275,6 @@ test("taskStream：超 8.5 分钟或超 48 步自动切流，append 失败时终
     assert.equal(done.messageId, "1700000200.000100");
     assert.equal(calls.filter((c) => c.method === "chat.postMessage").length, 1);
   } finally {
-    brokenHarness.cleanup();
+    await brokenHarness.cleanup();
   }
 });

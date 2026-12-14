@@ -93,6 +93,10 @@
 - [ProgressSink](../server/progress.ts) 与 [Bridge](../server/bridge.ts) 接入 2 秒步进轮询（仅步骤或 5 秒耗时变化时写入）、阶段性回复封口当前 Plan 卡片并无缝续开下一张卡片、最终回答直接合入末张卡片 `stopStream`（无步骤直出答复省略空 Plan 标题）；任务开始时给触发用户消息贴 `eyes`（👀），完成换成 `white_check_mark`（✅），失败换成 `x`（❌），超时进入 deferred 保留 `eyes` 至补发完成再换 `white_check_mark`；纯 `!m` 查询/切换不贴 Emoji，反应接口失败不阻断回复送达。
 - 验证：新增 [tests/task-steps.test.ts](../tests/task-steps.test.ts)、[tests/task-stream-bridge.test.ts](../tests/task-stream-bridge.test.ts) 与 [tests/channels/slack.test.ts](../tests/channels/slack.test.ts) 4 项单测并纳入默认 `npm test`（双侧 `npm run typecheck`、`npm test` 206/206、`check:package`、`check:runtime`、脱敏与文档链接守卫、`git diff --check` 全绿）。
 
+### Slack 后台完成通知与续跑卡片
+
+- 原轮保留后台通知之前的步骤和正文；任务归属匹配后，在同一 thread 展示后台终态、退出码、续跑工具步骤和全部模型阶段正文，不再只回发最后一条。无模型正文也可显示；原生流不可用时回退文本。详见 gotchas §8.1。
+
 ### Paseo 对话移交 Slack 接管（`/slack` 与 `!detach`，2026-12-09）
 
 - 新增 Paseo UI 会话内 `/slack` 斜杠命令（[index.client.tsx](../index.client.tsx)、[shared/handoff.ts](../shared/handoff.ts)）与 `im.handoff` RPC（[shared/contracts.ts](../shared/contracts.ts)），支持将任意 workspace / `cwd` 的非 Slack Paseo 对话移交已启用的 Slack 连接（默认向 `policy.operators[0]` 发起 DM，支持 `/slack new` 强制新开 thread 与 `/slack <连接名>` 指定连接）。
@@ -156,6 +160,7 @@
 | IM 历史关联过多 | 已归档或无绑定会话继续展示 | 直接列举历史 conversations，未与实时未归档目录求交 | gotchas §10 |
 | Telegram 出站全网失败 | 连接报「网络错误」自动重试，同机 curl 正常 | WSL2 双栈域名 IPv6 路由黑洞，node 拨号卡 v6 不回退 v4 | gotchas §5.5 |
 | 插件重载丢在途回复 | 重载窗口内的 agent 回复静默丢失 | 内存队列蒸发，job 冻结 dispatch null/sent | gotchas §7 |
+| Slack 后台到期通知和原轮阶段缺失 | 通知在 Paseo 可见但不在 Slack 卡片；同批扫描内已有阶段也会遗漏 | 卡片扫描丢弃整个前缀，后台回发只取最后一条 | gotchas §8.1 |
 | Pi 后台续跑答复未回发 IM | 首次 idle 已回复，后台完成后的最终答复丢失；或同 thread 中途插话后前序未到期 `bg_run` 唤醒答复丢失 | 旧桥接只追踪首轮；后继消息直接清空旧 `followup` 未交接 `pendingTasks` | gotchas §8 |
 | 微信配对无二维码 | 点击扫码配对无响应/白卡 | qrUrl 是 text/html 落地页 + pollLogin 30s 阻塞 + configure 鸡生蛋死锁 | gotchas §5.7 |
 | 凭证输入无显示/切换 | 手机端无眼睛按钮 | labelAccessory 仅 web host 渲染 | gotchas §5.6 |
