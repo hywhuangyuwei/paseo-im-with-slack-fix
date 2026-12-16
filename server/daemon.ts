@@ -29,6 +29,7 @@ export interface DaemonConnection {
   api: PaseoApi;
   serverId: string | null;
   setAgentModel(agentId: string, modelId: string): Promise<void>;
+  setAgentThinkingOption(agentId: string, thinkingOptionId: string | null): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -88,6 +89,9 @@ export async function connectLocalDaemon(home: string): Promise<DaemonConnection
     api: createPaseoApi(client),
     serverId: lock.serverId ?? null,
     setAgentModel: (agentId, modelId) => client.setAgentModel(agentId, modelId),
+    setAgentThinkingOption: async (agentId, thinkingOptionId) => {
+      await client.setAgentThinkingOption(agentId, thinkingOptionId);
+    },
     close: async () => {
       await client.close();
     },

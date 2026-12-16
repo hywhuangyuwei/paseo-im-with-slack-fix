@@ -385,7 +385,7 @@ function buildHomeTabView(
       elements: [
         {
           type: "mrkdwn",
-          text: "💡 `!m` 查当前模型  ·  `!m 关键词` 切换模型  ·  `!m 关键词 default` 设为默认",
+          text: "💡 `!m` 查当前模型与推理  ·  `!m 关键词 [effort]` / `!m effort` 切换  ·  `!m [关键词] [effort] default` 设为默认",
         },
         {
           type: "mrkdwn",
@@ -666,7 +666,7 @@ function buildDashboardThreadReplyPayload(
       },
       {
         type: "mrkdwn",
-        text: "💬 对话中发 `!m` 查当前模型  ·  `!m 关键词` 切换  ·  `!m 关键词 default` 设为默认",
+        text: "💬 对话中发 `!m` 查当前模型与推理  ·  `!m 关键词 [effort]` / `!m effort` 切换  ·  `!m [关键词] [effort] default` 设为默认",
       },
       {
         type: "mrkdwn",

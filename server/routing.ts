@@ -62,7 +62,7 @@ export class Router {
     state: StateStore,
     conversationKey: string,
     title: string,
-    override?: { provider?: string },
+    override?: { provider?: string; thinkingOptionId?: string },
   ): Promise<PrepareResult> {
     const api = await this.api();
     const target = this.targetFor(config, conversationKey);
@@ -119,12 +119,18 @@ export class Router {
     const profile = target.profile;
     const effectiveProvider = override?.provider ?? profile.provider;
     const sameProvider = providerIdOf(effectiveProvider) === providerIdOf(profile.provider);
+    const effectiveThinkingOptionId =
+      override?.thinkingOptionId !== undefined
+        ? override.thinkingOptionId
+        : sameProvider
+          ? profile.thinkingOptionId
+          : undefined;
     const buildPayload = (idempotencyKey: string) => ({
       idempotencyKey,
       config: {
         provider: effectiveProvider,
         ...(sameProvider && profile.modeId ? { modeId: profile.modeId } : {}),
-        ...(sameProvider && profile.thinkingOptionId ? { thinkingOptionId: profile.thinkingOptionId } : {}),
+        ...(effectiveThinkingOptionId ? { thinkingOptionId: effectiveThinkingOptionId } : {}),
         systemPrompt: profile.systemPrompt,
       },
       labels: { [CONNECTION_LABEL]: config.id, [CONVERSATION_LABEL]: conversationKey },

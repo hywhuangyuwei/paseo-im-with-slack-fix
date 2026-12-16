@@ -104,6 +104,12 @@
 - [Manager.handoff](../server/manager.ts) 持久化写入 `Registry.bindings`（递增 `revision`）并同步更新运行态 `StateStore.conversations`；若触发时原对话 `activeTurn` 正在运行，通过 [Bridge.observeHandoffTurn](../server/bridge.ts) 等待本轮结束并将结果发往该 Slack thread（不注册 `followup`），之后维持“Paseo 侧静默、Slack 侧续聊”的既有边界；Slack thread 内支持 `!detach` 立即中止观测并解除绑定。
 - 验证：新增 [tests/handoff.test.ts](../tests/handoff.test.ts) 与 Slack `openDirectChat` / `rememberThread` 单测，加入默认 `npm test`。
 
+### `!m` 临时推理强度支持（`!m <XXX> <effort>` / `!m <effort>`）
+
+- [server/model-command.ts](../server/model-command.ts) 支持原生推理强度等级（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）解析与按模型 `thinkingOptions` 校验，支持 `!m <模型> <effort>`、`!m <effort>` 与 `!m [模型] <effort> default`；裸 `!m` 查询在已有推理强度时一并展示`（推理：<level>）`。
+- [server/daemon.ts](../server/daemon.ts)、[server/manager.ts](../server/manager.ts)、[server/routing.ts](../server/routing.ts)、[server/state-store.ts](../server/state-store.ts)、[server/registry.ts](../server/registry.ts) 与 [server/bridge.ts](../server/bridge.ts) 接入 `setAgentThinkingOption`、首条消息直接创建 `thinkingOptionId`、`!m ... default` 持久化连接默认 `thinkingOptionId` 并刷新 Slack Dashboard。
+- [server/pi-model-extension.ts](../server/pi-model-extension.ts) 同步支持 Pi 原生 `getThinkingLevel` / `setThinkingLevel` 与 `reasoning`/`thinkingLevelMap` 支持等级校验。
+
 ### Pi 扩展版 `!m` 与统一精简切换提示（`feat/pi-model-command` 分支）
 
 - 新增 `server/pi-model-extension.ts`（并在 `package.json` 声明 `pi.extensions`），通过 `pi.on("input")` 拦截首行 `!m`，使非 IM 的 Paseo / Pi 会话同样支持裸 `!m` 查询、`!m 关键词` 纯切换及 `!m 关键词\n正文` 当轮切换。

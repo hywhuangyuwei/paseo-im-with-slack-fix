@@ -422,8 +422,13 @@ export class Manager {
           if (!this.daemonConnection) throw new UserFacingError("本地 Paseo daemon 尚未就绪。");
           await this.daemonConnection.setAgentModel(agentId, modelId);
         },
-        setDefaultPiModel: async (revision, senderId, modelId) => {
-          await this.registry.setDefaultPiModel(connection.id, revision, senderId, modelId);
+        setAgentThinkingOption: async (agentId, thinkingOptionId) => {
+          await this.daemon();
+          if (!this.daemonConnection) throw new UserFacingError("本地 Paseo daemon 尚未就绪。");
+          await this.daemonConnection.setAgentThinkingOption(agentId, thinkingOptionId);
+        },
+        setDefaultPiModel: async (revision, senderId, modelId, thinkingOptionId) => {
+          await this.registry.setDefaultPiModel(connection.id, revision, senderId, modelId, thinkingOptionId);
           void this.active.get(connection.id)?.adapter.refreshDashboard?.().catch(() => {});
         },
         unbindConversation: (conversationKey) => this.registry.unbindConversation(connection.id, conversationKey),

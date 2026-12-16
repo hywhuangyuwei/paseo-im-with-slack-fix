@@ -38,14 +38,33 @@ async function fixture(t: TestContext) {
   let createCount = 0;
   let failSwitch = false;
   let confirmSwitch = true;
+  let failThinking = false;
+  let confirmThinking = true;
   let failReceipt = false;
+  const PI_THINKING = [
+    { id: "off", label: "Off" },
+    { id: "minimal", label: "Minimal" },
+    { id: "low", label: "Low" },
+    { id: "medium", label: "Medium", isDefault: true },
+    { id: "high", label: "High" },
+  ];
   function splitSpec(spec: string): { provider: string; model: string } {
     const slash = spec.indexOf("/");
     return slash === -1 ? { provider: spec, model: "" } : { provider: spec.slice(0, slash), model: spec.slice(slash + 1) };
   }
-  function makeAgent(id: string, labels: Record<string, string> = {}, model = DEFAULT_MODEL, provider = "pi") {
+  function makeAgent(
+    id: string,
+    labels: Record<string, string> = {},
+    model = DEFAULT_MODEL,
+    provider = "pi",
+    thinkingOptionId?: string,
+  ) {
+    const runtimeInfo: { model: string; thinkingOptionId?: string } = {
+      model,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    };
     const snapshot = { id, provider, labels, status: "idle", archivedAt: null, activeTurn: false,
-      workspaceId: "ws-1", cwd: "/workspace", runtimeInfo: { model }, pendingPermissions: null };
+      workspaceId: "ws-1", cwd: "/workspace", runtimeInfo, pendingPermissions: null };
     const entries: { seqStart: number; seqEnd: number; item: { type: string; messageId: string } }[] = [];
     return {
       id, snapshot, entries,
@@ -61,10 +80,27 @@ async function fixture(t: TestContext) {
   const api = {
     providers: { snapshot: async () => ({ entries: [
       { provider: "pi", models: [
-        { id: DEFAULT_MODEL, label: "Default" }, { id: NEW_MODEL, label: "Argon" },
-        { id: "cloud/sol-a", label: "Sol A" }, { id: "cloud/sol-b", label: "Sol B" },
+        { id: DEFAULT_MODEL, label: "Default", thinkingOptions: PI_THINKING },
+        { id: NEW_MODEL, label: "Argon", thinkingOptions: PI_THINKING },
+        { id: "cloud/sol-a", label: "Sol A", thinkingOptions: PI_THINKING },
+        { id: "cloud/sol-b", label: "Sol B", thinkingOptions: PI_THINKING },
+        { id: "local/no-think", label: "No Think" },
       ] },
-      { provider: "antigravity", models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" }] },
+      {
+        provider: "antigravity",
+        models: [
+          {
+            id: "gemini-4-hydrogen",
+            label: "Gemini 4 Hydrogen",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+              { id: "xhigh", label: "Extra" },
+            ],
+          },
+        ],
+      },
       { provider: "codex", models: [{ id: "gpt-codex", label: "GPT Codex" }] },
     ] }) },
     agents: { ref: (id: string) => { const agent = agents.get(id); assert.ok(agent, `missing ${id}`); return agent; } },
@@ -73,7 +109,7 @@ async function fixture(t: TestContext) {
         createdPayloads.push(payload);
         const id = `agent-${++createCount}`;
         const parsed = splitSpec(payload.config.provider);
-        const agent = makeAgent(id, payload.labels, parsed.model, parsed.provider);
+        const agent = makeAgent(id, payload.labels, parsed.model, parsed.provider, payload.config.thinkingOptionId);
         agents.set(id, agent);
         return agent;
       } },
@@ -81,13 +117,20 @@ async function fixture(t: TestContext) {
   } as unknown as PaseoApi;
   const deps: BridgeDeps = {
     connectionId: CONNECTION_ID, config: currentConfig, state, queue, daemon: async () => api,
-    setDefaultPiModel: async (revision, senderId, modelId) => {
-      await registry.setDefaultPiModel(CONNECTION_ID, revision, senderId, modelId);
+    setDefaultPiModel: async (revision, senderId, modelId, thinkingOptionId) => {
+      await registry.setDefaultPiModel(CONNECTION_ID, revision, senderId, modelId, thinkingOptionId);
     },
     setAgentModel: async (id, model) => {
       events.push(`model:${id}:${model}`);
       if (failSwitch) throw new Error("switch rejected");
       if (confirmSwitch) agents.get(id)!.snapshot.runtimeInfo.model = model;
+    },
+    setAgentThinkingOption: async (id, thinkingOptionId) => {
+      events.push(`thinking:${id}:${thinkingOptionId}`);
+      if (failThinking) throw new Error("thinking rejected");
+      if (confirmThinking) {
+        agents.get(id)!.snapshot.runtimeInfo.thinkingOptionId = thinkingOptionId ?? undefined;
+      }
     },
     adapter: () => ({ channel: "slack", capabilities: { progress: "none", markdown: "plain", uploadImage: false,
       uploadFile: false, reactions: false, typing: false, maxChunkChars: 4000, threads: true },
@@ -110,6 +153,7 @@ async function fixture(t: TestContext) {
   return { bridge, deps, state, queue, sent, events, agents, createdPayloads,
     get config() { return currentConfig(); }, registry, root, deferred, message, send,
     failSwitch: () => { failSwitch = true; }, badConfirmation: () => { confirmSwitch = false; },
+    failThinking: () => { failThinking = true; }, badThinkingConfirmation: () => { confirmThinking = false; },
     failReceipt: () => { failReceipt = true; } };
 }
 
@@ -718,4 +762,104 @@ test("new workspace-routed conversations generate concise 2-char uuid + 5-char t
   await h.send("m4", "!m argon", "thread-3");
   assert.equal(h.createdPayloads.length, 3);
   assert.match(h.createdPayloads[2]!.title ?? "", /^Test · dm · [0-9a-f]{2} · 新对话$/);
+});
+
+test("!m <model> <effort> and !m <effort> switch thinking level across new and existing threads", async (t) => {
+  const h = await fixture(t);
+
+  // 1. Pi default workspace: first-thread !m argon high\nMESSAGE applies model then thinkingOptionId.
+  await h.send("m1", "!m argon high\nMESSAGE");
+  assert.deepEqual(h.events.slice(0, 4), [
+    `model:agent-1:${NEW_MODEL}`,
+    "thinking:agent-1:high",
+    `receipt:✅ 已切换模型：${NEW_MODEL}（推理：high）`,
+    `send:agent-1:${NEW_MODEL}:MESSAGE`,
+  ]);
+  assert.equal(h.state.job("m1")?.modelChange?.thinkingOptionId, "high");
+  assert.equal(h.state.job("m1")?.modelChange?.applied, true);
+
+  // Bare !m reports both current model and current thinking level.
+  await h.send("m2", "!m");
+  assert.equal(h.sent.at(-1)!.text, `当前模型：pi/${NEW_MODEL}（推理：high）`);
+
+  // Effort-only on existing Pi session switches thinking without calling setAgentModel.
+  const modelCallsBefore = h.events.filter((e) => e.startsWith("model:")).length;
+  await h.send("m3", "!m low");
+  assert.equal(h.events.filter((e) => e.startsWith("model:")).length, modelCallsBefore);
+  assert.equal(h.sent.at(-1)!.text, "✅ 已切换推理强度：low");
+  assert.equal(h.agents.get("agent-1")!.snapshot.runtimeInfo.thinkingOptionId, "low");
+
+  // 2. Effort-only on a brand new thread creates the agent with thinkingOptionId directly.
+  await h.send("m4", "!m minimal\nfirst", "thread-2");
+  assert.equal(h.createdPayloads[1]!.config.provider, `pi/${DEFAULT_MODEL}`);
+  assert.equal(h.createdPayloads[1]!.config.thinkingOptionId, "minimal");
+  assert.equal(h.agents.get("agent-2")!.snapshot.runtimeInfo.thinkingOptionId, "minimal");
+  assert.ok(h.events.includes("receipt:✅ 已切换推理强度：minimal"));
+  assert.ok(h.events.includes(`send:agent-2:${DEFAULT_MODEL}:first`));
+
+  // 3. Cross-provider first message with effort (Pi default -> Antigravity xhigh).
+  await h.send("m5", "!m hydrogen xhigh\nhi", "thread-3");
+  assert.equal(h.createdPayloads[2]!.config.provider, "antigravity/gemini-4-hydrogen");
+  assert.equal(h.createdPayloads[2]!.config.thinkingOptionId, "xhigh");
+  assert.ok(h.events.includes("receipt:✅ 已切换模型：antigravity/gemini-4-hydrogen（推理：xhigh）"));
+  assert.ok(h.events.includes("send:agent-3:gemini-4-hydrogen:hi"));
+
+  // Existing Antigravity session allows effort-only switch (medium) while still blocking model switch.
+  await h.send("m6", "!m medium", "thread-3");
+  assert.equal(h.sent.at(-1)!.text, "✅ 已切换推理强度：medium");
+  assert.equal(h.agents.get("agent-3")!.snapshot.runtimeInfo.thinkingOptionId, "medium");
+  await h.send("m7", "!m argon\nblocked", "thread-3");
+  assert.match(h.sent.at(-1)!.text, /仅支持在首条消息切换 provider/);
+});
+
+test("!m rejects unsupported or failed thinking switches before sending body", async (t) => {
+  const h = await fixture(t);
+  await h.send("m1", "!m argon xhigh\nbody");
+  assert.match(h.sent.at(-1)!.text, /不支持推理强度「xhigh」/);
+  assert.equal(h.agents.size, 0);
+  assert.equal(h.events.some((e) => e.startsWith("send:")), false);
+
+  await h.send("m2", "!m no-think high\nbody");
+  assert.match(h.sent.at(-1)!.text, /不支持设置推理强度/);
+  assert.equal(h.agents.size, 0);
+
+  h.failThinking();
+  await h.send("m3", "!m argon low\nbody");
+  assert.match(h.sent.at(-1)!.text, /模型已切换，但推理强度切换失败，正文未发送/);
+  assert.equal(h.events.some((e) => e.endsWith(":body")), false);
+
+  const unconfirmed = await fixture(t);
+  unconfirmed.badThinkingConfirmation();
+  await unconfirmed.send("m4", "!m argon low\nbody");
+  assert.match(unconfirmed.sent.at(-1)!.text, /推理强度切换未能确认，正文未发送/);
+  assert.equal(unconfirmed.events.some((e) => e.endsWith(":body")), false);
+});
+
+test("!m [model] <effort> default persists default thinkingOptionId and reports it on bare !m", async (t) => {
+  const h = await fixture(t);
+  h.config.policy.operators = ["user-1"];
+
+  await h.send("m1", "!m argon high default");
+  assert.equal(
+    h.sent.at(-1)!.text,
+    `✅ 本 IM 连接新会话的默认模型已设为：pi/${NEW_MODEL}，推理强度：high（已有会话不变）`,
+  );
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.provider, `pi/${NEW_MODEL}`);
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.thinkingOptionId, "high");
+
+  await h.send("m2", "!m", "thread-new");
+  assert.equal(h.sent.at(-1)!.text, `当前模型（新会话默认）：pi/${NEW_MODEL}（推理：high）`);
+
+  await h.send("m3", "!m low default");
+  assert.equal(h.sent.at(-1)!.text, "✅ 本 IM 连接新会话的默认推理强度已设为：low（已有会话不变）");
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.provider, `pi/${NEW_MODEL}`);
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.thinkingOptionId, "low");
+
+  await h.send("m4", "!m xhigh default");
+  assert.match(h.sent.at(-1)!.text, /不支持推理强度「xhigh」/);
+  assert.equal(h.config.target?.kind === "workspace" && h.config.target.profile.thinkingOptionId, "low");
+
+  await h.send("m5", "hello", "thread-new");
+  assert.equal(h.createdPayloads[0]!.config.provider, `pi/${NEW_MODEL}`);
+  assert.equal(h.createdPayloads[0]!.config.thinkingOptionId, "low");
 });

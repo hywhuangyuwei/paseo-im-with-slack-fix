@@ -110,13 +110,26 @@ export class Registry {
     });
   }
 
-  setDefaultPiModel(id: string, revision: number, senderId: string, modelId: string): Promise<Connection> {
+  setDefaultPiModel(
+    id: string,
+    revision: number,
+    senderId: string,
+    modelId: string | null,
+    thinkingOptionId?: string,
+  ): Promise<Connection> {
     return this.edit(id, revision, (current) => {
       const target = requireDefaultPiTarget(current, senderId);
-      const provider = `pi/${modelId}`;
-      if (target.profile.provider === provider) return undefined;
-      const profile = profileSchema.safeParse({ ...target.profile, provider });
-      if (!profile.success) throw new UserFacingError("模型 ID 无法保存到工作区配置，默认模型未修改。");
+      const provider = modelId ? `pi/${modelId}` : target.profile.provider;
+      const nextThinking = thinkingOptionId ?? target.profile.thinkingOptionId;
+      if (target.profile.provider === provider && target.profile.thinkingOptionId === nextThinking) {
+        return undefined;
+      }
+      const profile = profileSchema.safeParse({
+        ...target.profile,
+        provider,
+        ...(nextThinking !== undefined ? { thinkingOptionId: nextThinking } : {}),
+      });
+      if (!profile.success) throw new UserFacingError("模型或推理强度无法保存到工作区配置，默认配置未修改。");
       // Do not use the route-changing save RPC: live agent bindings must stay put.
       return { ...current, target: { ...target, profile: profile.data } };
     });

@@ -24,11 +24,14 @@ import {
   deliveryQueueKey,
   formatCurrentModelNotice,
   formatModelSwitchNotice,
+  modelIdOf,
   parseModelCommand,
   providerIdOf,
   resolveExistingPiModel,
   resolvePiModel,
   resolveTargetModel,
+  resolveThinkingOption,
+  type EffortLevel,
 } from "./model-command.ts";
 import type { Job, StateStore } from "./state-store.ts";
 import { advanceFollowup, type FollowupSegment } from "./followup.ts";
@@ -72,7 +75,8 @@ export interface BridgeDeps {
   queue: AgentQueue;
   daemon: () => Promise<PaseoApi>;
   setAgentModel?: (agentId: string, modelId: string) => Promise<void>;
-  setDefaultPiModel?: (revision: number, senderId: string, modelId: string) => Promise<void>;
+  setAgentThinkingOption?: (agentId: string, thinkingOptionId: string | null) => Promise<void>;
+  setDefaultPiModel?: (revision: number, senderId: string, modelId: string | null, thinkingOptionId?: string) => Promise<void>;
   unbindConversation?: (conversationKey: string) => Promise<boolean>;
   settings: () => Promise<ImSettings>;
   deferred: { track(jobId: string): void; resolve(jobId: string): void };
@@ -1199,30 +1203,51 @@ export class Bridge {
     }
   }
 
-  private async setDefaultModel(job: Job, query: string, body: string): Promise<string> {
+  private async setDefaultModel(
+    job: Job,
+    query: string,
+    effort: EffortLevel | undefined,
+    body: string,
+  ): Promise<string> {
     if (body) {
-      throw new UserFacingError("用法：请单独发送 !m 模型关键词 default，不要附带正文。默认模型未修改，正文未发送。");
+      throw new UserFacingError("用法：请单独发送 !m [模型关键词] [推理强度] default，不要附带正文。默认配置未修改，正文未发送。");
     }
     const config = this.deps.config();
-    requireDefaultPiTarget(config, job.senderId);
+    const target = requireDefaultPiTarget(config, job.senderId);
     if (job.defaultModelRevision !== config.revision) {
       throw new UserFacingError("连接设置已更新，请核对当前默认模型后重新发送命令。");
     }
     if (!this.deps.setDefaultPiModel) throw new UserFacingError("当前桥接不支持修改新会话默认模型。");
     const api = await this.deps.daemon();
     const snapshot = await api.providers.snapshot();
-    const model = resolvePiModel(query, mapProviderChoices(snapshot.entries));
+    const choices = mapProviderChoices(snapshot.entries);
+    const model = query ? resolvePiModel(query, choices) : null;
+    const effectiveModelId = model?.id ?? modelIdOf(target.profile.provider);
+    const thinkingOptionId = effort
+      ? resolveThinkingOption("pi", effectiveModelId, effort, choices)
+      : undefined;
     this.deps.signal.throwIfAborted();
-    await this.deps.setDefaultPiModel(job.defaultModelRevision, job.senderId, model.id);
-    return `✅ 本 IM 连接新会话的默认模型已设为：pi/${model.id}（已有会话不变）`;
+    await this.deps.setDefaultPiModel(
+      job.defaultModelRevision,
+      job.senderId,
+      model ? model.id : null,
+      thinkingOptionId,
+    );
+    if (model && thinkingOptionId) {
+      return `✅ 本 IM 连接新会话的默认模型已设为：pi/${model.id}，推理强度：${thinkingOptionId}（已有会话不变）`;
+    }
+    if (model) {
+      return `✅ 本 IM 连接新会话的默认模型已设为：pi/${model.id}（已有会话不变）`;
+    }
+    return `✅ 本 IM 连接新会话的默认推理强度已设为：${thinkingOptionId}（已有会话不变）`;
   }
 
   private async answer(job: Job, sink: ProgressSink, signal: AbortSignal = this.deps.signal): Promise<string> {
     const command = parseModelCommand(job.text);
     if (command && job.answer) return job.answer;
-    if (command?.setDefault) return this.setDefaultModel(job, command.query, command.body);
+    if (command?.setDefault) return this.setDefaultModel(job, command.query, command.effort, command.body);
     const api = await this.deps.daemon();
-    if (command && !command.query) {
+    if (command && !command.query && !command.effort) {
       if (command.body) throw new UserFacingError("用法：!m 单独发送以查询当前模型；如需发送正文，请指定模型关键词或另发一条消息。");
       const target = this.router.targetFor(this.deps.config(), job.conversationKey);
       const known = this.deps.state.get().conversations[job.conversationKey]?.agentId ??
@@ -1233,13 +1258,20 @@ export class Bridge {
         if (snapshot && !snapshot.agent.archivedAt) {
           this.deps.state.updateJob(job.messageId, { agentId: known, routeKey: job.conversationKey });
           const model = snapshot.agent.runtimeInfo?.model;
-          return formatCurrentModelNotice(model, snapshot.agent.provider);
+          const thinking = snapshot.agent.runtimeInfo?.thinkingOptionId;
+          return formatCurrentModelNotice(model, snapshot.agent.provider, thinking);
         }
       }
-      if (target?.kind === "workspace") return `当前模型（新会话默认）：${target.profile.provider}`;
+      if (target?.kind === "workspace") {
+        const thinking = target.profile.thinkingOptionId;
+        return thinking
+          ? `当前模型（新会话默认）：${target.profile.provider}（推理：${thinking}）`
+          : `当前模型（新会话默认）：${target.profile.provider}`;
+      }
       throw new UserFacingError("当前没有可查询的聊天模型，请先配置消息去向或创建会话。");
     }
     let providerOverride: string | undefined;
+    let thinkingOverride: string | undefined;
     if (command && job.dispatch !== "sent") {
       const target = this.router.targetFor(this.deps.config(), job.conversationKey);
       if (target?.kind !== "workspace") {
@@ -1249,45 +1281,82 @@ export class Bridge {
       const knownId = job.agentId ?? this.deps.state.get().conversations[job.conversationKey]?.agentId ?? null;
       const knownSnap = knownId ? await refreshLinkedAgent(api.agents.ref(knownId)) : null;
       const hasLiveAgent = Boolean(knownSnap && !knownSnap.agent.archivedAt && knownSnap.agent.status !== "closed");
-      if (hasLiveAgent && knownSnap!.agent.provider !== "pi") {
+      if (hasLiveAgent && command.query && knownSnap!.agent.provider !== "pi") {
         throw new UserFacingError("!m 仅支持在首条消息切换 provider，或在同一 Pi 会话内切换模型。模型未修改，正文未发送。");
       }
       if (!job.modelChange) {
         const snapshot = await api.providers.snapshot();
         const choices = mapProviderChoices(snapshot.entries);
-        const model = hasLiveAgent
-          ? resolveExistingPiModel(command.query, choices)
-          : resolveTargetModel(command.query, choices);
-        const directCreate = !hasLiveAgent && (model.providerId !== defaultProviderId || defaultProviderId !== "pi");
-        await this.deps.state.mutate((draft) => {
-          draft.jobs[job.messageId]!.modelChange = {
-            providerId: model.providerId,
-            modelId: model.modelId,
-            ...(directCreate ? { directCreate: true } : {}),
-            applied: false,
-            notified: false,
-          };
-        });
+        if (command.query) {
+          const model = hasLiveAgent
+            ? resolveExistingPiModel(command.query, choices)
+            : resolveTargetModel(command.query, choices);
+          const thinkingOptionId = command.effort
+            ? resolveThinkingOption(model.providerId, model.modelId, command.effort, choices)
+            : undefined;
+          const directCreate = !hasLiveAgent && (model.providerId !== defaultProviderId || defaultProviderId !== "pi");
+          await this.deps.state.mutate((draft) => {
+            draft.jobs[job.messageId]!.modelChange = {
+              providerId: model.providerId,
+              modelId: model.modelId,
+              ...(thinkingOptionId ? { thinkingOptionId } : {}),
+              ...(directCreate ? { directCreate: true } : {}),
+              applied: false,
+              notified: false,
+            };
+          });
+        } else {
+          const providerId = hasLiveAgent ? knownSnap!.agent.provider : defaultProviderId;
+          const currentModelId = hasLiveAgent
+            ? knownSnap!.agent.runtimeInfo?.model
+            : modelIdOf(target.profile.provider);
+          if (!currentModelId) {
+            throw new UserFacingError("当前会话尚未解析模型，无法校验推理强度，推理强度未修改，正文未发送。");
+          }
+          const thinkingOptionId = resolveThinkingOption(providerId, currentModelId, command.effort!, choices);
+          const directCreate = !hasLiveAgent;
+          await this.deps.state.mutate((draft) => {
+            draft.jobs[job.messageId]!.modelChange = {
+              providerId,
+              thinkingOptionId,
+              ...(directCreate ? { directCreate: true } : {}),
+              applied: false,
+              notified: false,
+            };
+          });
+        }
         job = this.deps.state.job(job.messageId)!;
       }
       const changeProviderId = job.modelChange!.providerId ?? "pi";
-      if (hasLiveAgent && changeProviderId !== knownSnap!.agent.provider) {
+      if (hasLiveAgent && job.modelChange!.modelId && changeProviderId !== knownSnap!.agent.provider) {
         throw new UserFacingError(
           `已有会话不支持跨 provider 切换（当前为 ${knownSnap!.agent.provider}，目标为 ${changeProviderId}）；请新开 thread 在首条消息使用 !m。模型未修改，正文未发送。`,
         );
       }
       if (job.modelChange!.directCreate && !hasLiveAgent) {
-        providerOverride = `${changeProviderId}/${job.modelChange!.modelId}`;
+        if (job.modelChange!.modelId) {
+          providerOverride = `${changeProviderId}/${job.modelChange!.modelId}`;
+        }
+        if (job.modelChange!.thinkingOptionId) {
+          thinkingOverride = job.modelChange!.thinkingOptionId;
+        }
       }
     }
     if (!job.agentId) {
       const firstText = command ? command.body : job.text;
+      const prepareOverride =
+        providerOverride || thinkingOverride
+          ? {
+              ...(providerOverride ? { provider: providerOverride } : {}),
+              ...(thinkingOverride ? { thinkingOptionId: thinkingOverride } : {}),
+            }
+          : undefined;
       const prepared = await this.router.prepare(
         this.deps.config(),
         this.deps.state,
         job.conversationKey,
         buildConversationTitle(firstText),
-        providerOverride ? { provider: providerOverride } : undefined,
+        prepareOverride,
       );
       job = this.deps.state.updateJob(job.messageId, { agentId: prepared.agentId, routeKey: job.conversationKey }) ?? job;
     }
@@ -1315,10 +1384,10 @@ export class Bridge {
         const targetProviderId = job.modelChange?.providerId ?? "pi";
         const createdDirect = Boolean(job.modelChange?.directCreate);
         if (command) {
-          if (!createdDirect && snapshot.agent.provider !== "pi") {
+          if (!createdDirect && job.modelChange?.modelId && snapshot.agent.provider !== "pi") {
             throw new UserFacingError("!m 仅支持在首条消息切换 provider，或在同一 Pi 会话内切换模型。模型未修改，正文未发送。");
           }
-          if (createdDirect && snapshot.agent.provider !== targetProviderId) {
+          if (createdDirect && job.modelChange?.modelId && snapshot.agent.provider !== targetProviderId) {
             throw new UserFacingError(
               `已有会话不支持跨 provider 切换（当前为 ${snapshot.agent.provider}，目标为 ${targetProviderId}）；请新开 thread 在首条消息使用 !m。模型未修改，正文未发送。`,
             );
@@ -1348,28 +1417,61 @@ export class Bridge {
           const change = job.modelChange!;
           if (!change.applied) {
             if (createdDirect) {
-              if (snapshot.agent.provider !== targetProviderId || (snapshot.agent.runtimeInfo?.model && snapshot.agent.runtimeInfo.model !== change.modelId)) {
+              if (
+                change.modelId &&
+                (snapshot.agent.provider !== targetProviderId ||
+                  (snapshot.agent.runtimeInfo?.model && snapshot.agent.runtimeInfo.model !== change.modelId))
+              ) {
                 throw new UserFacingError("模型切换未能确认，正文未发送；请在 Paseo 中核对当前模型。");
+              }
+              if (
+                change.thinkingOptionId &&
+                snapshot.agent.runtimeInfo?.thinkingOptionId &&
+                snapshot.agent.runtimeInfo.thinkingOptionId !== change.thinkingOptionId
+              ) {
+                throw new UserFacingError("推理强度切换未能确认，正文未发送；请在 Paseo 中核对当前推理强度。");
               }
               await this.deps.state.mutate((draft) => { draft.jobs[job.messageId]!.modelChange!.applied = true; });
             } else {
-              if (!this.deps.setAgentModel) throw new UserFacingError("当前桥接不支持模型切换，正文未发送。");
-              try {
-                await this.deps.setAgentModel(job.agentId!, change.modelId);
-              } catch {
-                throw new UserFacingError("Pi 模型切换失败，正文未发送；请在 Paseo 查看详情或换模型重试。");
+              if (change.modelId) {
+                if (!this.deps.setAgentModel) throw new UserFacingError("当前桥接不支持模型切换，正文未发送。");
+                try {
+                  await this.deps.setAgentModel(job.agentId!, change.modelId);
+                } catch {
+                  throw new UserFacingError("Pi 模型切换失败，正文未发送；请在 Paseo 查看详情或换模型重试。");
+                }
+                const confirmed = await agent.refresh();
+                if (confirmed?.agent.runtimeInfo?.model !== change.modelId) {
+                  throw new UserFacingError("Pi 模型切换未能确认，正文未发送；请在 Paseo 中核对当前模型。");
+                }
               }
-              const confirmed = await agent.refresh();
-              if (confirmed?.agent.runtimeInfo?.model !== change.modelId) {
-                throw new UserFacingError("Pi 模型切换未能确认，正文未发送；请在 Paseo 中核对当前模型。");
+              if (change.thinkingOptionId) {
+                if (!this.deps.setAgentThinkingOption) {
+                  throw new UserFacingError("当前桥接不支持推理强度切换，正文未发送。");
+                }
+                try {
+                  await this.deps.setAgentThinkingOption(job.agentId!, change.thinkingOptionId);
+                } catch {
+                  throw new UserFacingError(
+                    change.modelId
+                      ? "模型已切换，但推理强度切换失败，正文未发送；请在 Paseo 查看详情或重试。"
+                      : "推理强度切换失败，正文未发送；请在 Paseo 查看详情或重试。",
+                  );
+                }
+                const confirmed = await agent.refresh();
+                if (confirmed?.agent.runtimeInfo?.thinkingOptionId !== change.thinkingOptionId) {
+                  throw new UserFacingError("推理强度切换未能确认，正文未发送；请在 Paseo 中核对当前推理强度。");
+                }
               }
               await this.deps.state.mutate((draft) => { draft.jobs[job.messageId]!.modelChange!.applied = true; });
             }
           }
-          const noticeId = createdDirect || targetProviderId !== "pi"
-            ? `${targetProviderId}/${change.modelId}`
-            : change.modelId;
-          const notice = formatModelSwitchNotice(noticeId);
+          const noticeModelId = change.modelId
+            ? createdDirect || targetProviderId !== "pi"
+              ? `${targetProviderId}/${change.modelId}`
+              : change.modelId
+            : null;
+          const notice = formatModelSwitchNotice(noticeModelId, change.thinkingOptionId);
           if (!command.body) return notice;
           if (!change.notified) {
             // Do not execute the body silently if the receipt cannot be delivered.
@@ -1377,7 +1479,13 @@ export class Bridge {
             try {
               sent = await this.deps.adapter().sendText({ chatId: job.chatId, threadId: job.threadId ?? undefined, text: notice });
             } catch {
-              throw new UserFacingError(`模型已切换为 ${change.modelId}，但切换回执发送失败，正文未发送。请核对后重试。`);
+              const targetLabel = [
+                noticeModelId,
+                change.thinkingOptionId ? `推理：${change.thinkingOptionId}` : null,
+              ]
+                .filter(Boolean)
+                .join(" / ");
+              throw new UserFacingError(`已切换为 ${targetLabel}，但切换回执发送失败，正文未发送。请核对后重试。`);
             }
             if (sent.messageId) this.deps.adapter().rememberOwnMessage?.(sent.messageId);
             await this.deps.state.mutate((draft) => { draft.jobs[job.messageId]!.modelChange!.notified = true; });
