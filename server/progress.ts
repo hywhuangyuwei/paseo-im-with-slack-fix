@@ -243,7 +243,7 @@ export function createProgressSink(
               chatId,
               threadId,
               recipientUserId: options?.recipientUserId,
-              title: `Continuing... · ${elapsedSeconds}s`,
+              title: `${elapsedSeconds}s · Continuing...`,
             });
             taskStreamId = next.streamId;
             taskStreamFallback = next.fallback;

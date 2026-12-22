@@ -291,22 +291,126 @@ test("finalizeSteps, formatPlanTitle, and shortPath", () => {
     ["complete", "error"],
   );
 
-  assert.equal(formatPlanTitle({ phase: "working", tasks: [], elapsedSeconds: 3 }), "Working... · 3s");
-  assert.equal(formatPlanTitle({ phase: "working", tasks: running, elapsedSeconds: 6 }), "Working (1/2) · 6s");
+  assert.equal(formatPlanTitle({ phase: "working", tasks: [], elapsedSeconds: 3 }), "3s · Working...");
+  assert.equal(
+    formatPlanTitle({ phase: "working", tasks: [], elapsedSeconds: 3, generatingReply: true }),
+    "3s · Generating reply...",
+  );
+  assert.equal(
+    formatPlanTitle({
+      phase: "working",
+      tasks: [{ id: "reasoning:1", title: "Thinking", status: "in_progress" }],
+      elapsedSeconds: 3,
+    }),
+    "3s · Thinking...",
+  );
+  assert.equal(
+    formatPlanTitle({ phase: "working", tasks: running, elapsedSeconds: 6 }),
+    "6s · 2 Steps (Read×1, Tool×1) · Run npm test",
+  );
+  assert.equal(
+    formatPlanTitle({
+      phase: "working",
+      tasks: [
+        { id: "reasoning:1", title: "Thinking", status: "complete" },
+        { id: "todo:t1", title: "Plan work", status: "complete" },
+        { id: "tool:r1", title: "Read a.ts", status: "complete" },
+        { id: "tool:s1", title: "Run command: npm test", status: "complete" },
+      ],
+      elapsedSeconds: 15,
+      generatingReply: true,
+    }),
+    "15s · 2 Steps (Read×1, Shell×1) · Generating reply...",
+  );
+  assert.equal(
+    formatPlanTitle({
+      phase: "working",
+      tasks: [
+        { id: "tool:r1", title: "Read a.ts", status: "complete" },
+        { id: "reasoning:2", title: "Thinking", status: "in_progress" },
+      ],
+      elapsedSeconds: 8,
+    }),
+    "8s · 1 Step (Read×1) · Thinking...",
+  );
+  assert.equal(
+    formatPlanTitle({ phase: "completed", tasks: [], elapsedSeconds: 2 }),
+    "2s · Completed",
+  );
   assert.equal(
     formatPlanTitle({ phase: "completed", tasks: finalizeSteps(running, "complete"), elapsedSeconds: 9 }),
-    "Completed 2 steps · 9s",
+    "9s · 2 Steps (Read×1, Tool×1)",
   );
   assert.equal(
     formatPlanTitle({ phase: "completed", tasks: finalizeSteps(running, "error"), elapsedSeconds: 9 }),
-    "Completed 2 steps (1 failed) · 9s",
+    "9s · 2 Steps (Read×1, Tool×1)",
   );
   assert.equal(
     formatPlanTitle({ phase: "failed", tasks: finalizeSteps(running, "error"), elapsedSeconds: 12 }),
-    "Failed (1/2) · 12s",
+    "12s · Failed · 2 Steps (Read×1, Tool×1)",
+  );
+  assert.equal(
+    formatPlanTitle({ phase: "failed", tasks: [], elapsedSeconds: 12 }),
+    "12s · Failed",
   );
   assert.equal(
     formatPlanTitle({ phase: "timeout", tasks: running, elapsedSeconds: 300 }),
-    "Timed out; continuing in background · 300s",
+    "300s · Timed out; continuing in background · 2 Steps (Read×1, Tool×1)",
+  );
+  assert.equal(
+    formatPlanTitle({ phase: "stopped", tasks: [], elapsedSeconds: 5 }),
+    "5s · Stopped",
+  );
+});
+
+test("formatPlanTitle: groups all categories, keeps top 3 with ellipsis, and caps current step length", () => {
+  const manyTasks = [
+    { id: "tool:r1", title: "Read a.ts", status: "complete" as const },
+    { id: "tool:r2", title: "read b.ts", status: "complete" as const },
+    { id: "tool:r3", title: "Read file", status: "complete" as const },
+    { id: "tool:s1", title: "Run command: ls", status: "complete" as const },
+    { id: "tool:s2", title: "bash: npm test", status: "complete" as const },
+    { id: "tool:e1", title: "Edit a.ts (+1 / -1 lines)", status: "complete" as const },
+    { id: "tool:e2", title: "edit b.ts", status: "complete" as const },
+    { id: "tool:w1", title: "Write c.ts", status: "complete" as const },
+    { id: "tool:q1", title: "Search (grep): foo", status: "complete" as const },
+    { id: "tool:a1", title: "Sub-agent (explore): inspect", status: "complete" as const },
+    { id: "compaction:1", title: "Compact context", status: "complete" as const },
+    { id: "background:b1", title: "Background task completed: build", status: "complete" as const },
+    {
+      id: "tool:f1",
+      title: "Fetch https://example.com/very/long/documentation/page/path",
+      status: "in_progress" as const,
+    },
+  ];
+  assert.equal(
+    formatPlanTitle({ phase: "working", tasks: manyTasks, elapsedSeconds: 42 }),
+    "42s · 13 Steps (Read×3, Shell×2, Edit×2…) · Fetch https://example.com/very/long…",
+  );
+  assert.equal(
+    formatPlanTitle({ phase: "completed", tasks: finalizeSteps(manyTasks, "complete"), elapsedSeconds: 42 }),
+    "42s · 13 Steps (Read×3, Shell×2, Edit×2…)",
+  );
+
+  // Equal counts keep first-seen order when picking the top 3.
+  const tied = [
+    { id: "tool:q1", title: "Search (rg): bar", status: "complete" as const },
+    { id: "background:b1", title: "Background task completed", status: "complete" as const },
+    { id: "tool:a1", title: "Sub-agent: check", status: "complete" as const },
+    { id: "compaction:1", title: "Compact context", status: "complete" as const },
+  ];
+  assert.equal(
+    formatPlanTitle({ phase: "completed", tasks: tied, elapsedSeconds: 10 }),
+    "10s · 4 Steps (Search×1, Bg×1, Agent×1…)",
+  );
+
+  // Non-countable active step stands alone with wider length cap.
+  assert.equal(
+    formatPlanTitle({
+      phase: "working",
+      tasks: [{ id: "todo:t1", title: "Updating implementation plan", status: "in_progress" }],
+      elapsedSeconds: 4,
+    }),
+    "4s · Updating implementation plan",
   );
 });

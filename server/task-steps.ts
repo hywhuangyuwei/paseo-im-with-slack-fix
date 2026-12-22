@@ -20,6 +20,21 @@ export interface TaskStepSnapshot {
 const MAX_TITLE_CHARS = 120;
 const MAX_DETAIL_CHARS = 240;
 const MAX_ID_CHARS = 64;
+const MAX_SUMMARY_CATEGORIES = 3;
+const MAX_CURRENT_STEP_CHARS = 36;
+const MAX_STANDALONE_STEP_CHARS = 48;
+
+type StepCategory =
+  | "Read"
+  | "Edit"
+  | "Write"
+  | "Shell"
+  | "Search"
+  | "Fetch"
+  | "Agent"
+  | "Compact"
+  | "Bg"
+  | "Tool";
 
 function compactLine(value: string, maxChars: number): string {
   const single = value.replace(/\s+/g, " ").trim();
@@ -489,6 +504,87 @@ export function finalizeSteps(
   }));
 }
 
+function classifyTaskStep(task: TaskStepUpdate): StepCategory | null {
+  if (task.id.startsWith("reasoning:") || task.id.startsWith("todo:")) return null;
+  if (task.id.startsWith("compaction:")) return "Compact";
+  if (task.id.startsWith("background:")) return "Bg";
+
+  const title = task.title.trim();
+  const lower = title.toLowerCase();
+  if (title === "Thinking") return null;
+  if (title === "Compact context") return "Compact";
+  if (lower.startsWith("read ") || lower === "read file") return "Read";
+  if (lower.startsWith("edit ") || lower === "edit file") return "Edit";
+  if (lower.startsWith("write ") || lower === "write file") return "Write";
+  if (
+    lower.startsWith("run command:") ||
+    lower.startsWith("bash:") ||
+    lower.startsWith("shell:") ||
+    lower.startsWith("sh:") ||
+    /^run (bash|sh|shell)$/.test(lower)
+  ) {
+    return "Shell";
+  }
+  if (
+    lower.startsWith("search (") ||
+    lower.startsWith("search:") ||
+    lower.startsWith("grep ") ||
+    lower.startsWith("find ")
+  ) {
+    return "Search";
+  }
+  if (lower.startsWith("fetch ") || lower === "fetch url") return "Fetch";
+  if (lower.startsWith("sub-agent")) return "Agent";
+  return "Tool";
+}
+
+function summarizeTaskSteps(tasks: readonly TaskStepUpdate[]): { total: number; text: string } | null {
+  const counts = new Map<StepCategory, { count: number; order: number }>();
+  let total = 0;
+  let order = 0;
+  for (const task of tasks) {
+    const category = classifyTaskStep(task);
+    if (!category) continue;
+    total += 1;
+    const existing = counts.get(category);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(category, { count: 1, order });
+      order += 1;
+    }
+  }
+  if (total === 0) return null;
+  const entries = [...counts.entries()];
+  const truncated = entries.length > MAX_SUMMARY_CATEGORIES;
+  const shown = truncated
+    ? entries
+        .sort((a, b) => b[1].count - a[1].count || a[1].order - b[1].order)
+        .slice(0, MAX_SUMMARY_CATEGORIES)
+    : entries;
+  const breakdown = shown.map(([label, { count }]) => `${label}×${count}`).join(", ");
+  const noun = total === 1 ? "Step" : "Steps";
+  return {
+    total,
+    text: `${total} ${noun} (${breakdown}${truncated ? "…" : ""})`,
+  };
+}
+
+function currentStepLabel(
+  tasks: readonly TaskStepUpdate[],
+  generatingReply: boolean | undefined,
+  maxChars: number,
+): string | undefined {
+  for (let i = tasks.length - 1; i >= 0; i -= 1) {
+    const task = tasks[i]!;
+    if (task.status !== "in_progress") continue;
+    if (task.title === "Thinking") return "Thinking...";
+    const label = compactLine(task.title, maxChars);
+    if (label) return label;
+  }
+  return generatingReply ? "Generating reply..." : undefined;
+}
+
 export function formatPlanTitle(params: {
   phase: "working" | "completed" | "failed" | "timeout" | "stopped";
   tasks: readonly TaskStepUpdate[];
@@ -496,36 +592,31 @@ export function formatPlanTitle(params: {
   generatingReply?: boolean;
 }): string {
   const elapsed = `${Math.max(1, Math.round(params.elapsedSeconds))}s`;
-  const total = params.tasks.length;
-  const done = params.tasks.filter((task) => task.status === "complete").length;
-  const failed = params.tasks.filter((task) => task.status === "error").length;
+  const summary = summarizeTaskSteps(params.tasks);
 
   if (params.phase === "completed") {
-    if (total === 0) return `Completed · ${elapsed}`;
-    const noun = total === 1 ? "step" : "steps";
-    if (failed > 0) return `Completed ${total} ${noun} (${failed} failed) · ${elapsed}`;
-    return `Completed ${total} ${noun} · ${elapsed}`;
+    return summary ? `${elapsed} · ${summary.text}` : `${elapsed} · Completed`;
   }
   if (params.phase === "failed") {
-    return total > 0 ? `Failed (${done}/${total}) · ${elapsed}` : `Failed · ${elapsed}`;
+    return summary ? `${elapsed} · Failed · ${summary.text}` : `${elapsed} · Failed`;
   }
   if (params.phase === "timeout") {
-    return `Timed out; continuing in background · ${elapsed}`;
+    return summary
+      ? `${elapsed} · Timed out; continuing in background · ${summary.text}`
+      : `${elapsed} · Timed out; continuing in background`;
   }
   if (params.phase === "stopped") {
-    return `Stopped · ${elapsed}`;
+    return summary ? `${elapsed} · Stopped · ${summary.text}` : `${elapsed} · Stopped`;
   }
 
   // phase === "working"
-  if (total === 0) {
-    return params.generatingReply ? `Generating reply... · ${elapsed}` : `Working... · ${elapsed}`;
-  }
-  const hasRunning = params.tasks.some((task) => task.status === "in_progress");
-  if (!hasRunning && params.generatingReply) {
-    return `Generating reply... (${total} ${total === 1 ? "step" : "steps"}) · ${elapsed}`;
-  }
-  if (total === 1 && params.tasks[0]?.title === "Thinking" && hasRunning) {
-    return `Thinking... · ${elapsed}`;
-  }
-  return `Working (${done + failed}/${total}) · ${elapsed}`;
+  const active = currentStepLabel(
+    params.tasks,
+    params.generatingReply,
+    summary ? MAX_CURRENT_STEP_CHARS : MAX_STANDALONE_STEP_CHARS,
+  );
+  if (summary && active) return `${elapsed} · ${summary.text} · ${active}`;
+  if (summary) return `${elapsed} · ${summary.text}`;
+  if (active) return `${elapsed} · ${active}`;
+  return `${elapsed} · Working...`;
 }

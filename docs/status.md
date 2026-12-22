@@ -87,10 +87,10 @@
 
 ### Slack 原生任务状态流（Plan / Task Card）与工作生命周期 Emoji（`feat/pi-model-command` 分支）
 
-- 新增 [server/task-steps.ts](../server/task-steps.ts)，从 Paseo 投影时间线提取 `tool_call`、`reasoning`、`compaction`、`todo` 步骤，生成简洁原生英文标题与状态（`in_progress` / `complete` / `error`），文件 `read`/`write`/`edit` 步骤直接标注行数/增删行数（不展示具体起始行号，也不泄露原始文件内容或大段 stdout），并复用同一次分页扫描提供阶段边界与步骤切片。
+- 新增 [server/task-steps.ts](../server/task-steps.ts)，从 Paseo 投影时间线提取 `tool_call`、`reasoning`、`compaction`、`todo` 步骤，生成简洁原生英文标题与状态（`in_progress` / `complete` / `error`），文件 `read`/`write`/`edit` 步骤直接标注行数/增删行数（不展示具体起始行号，也不泄露原始文件内容或大段 stdout），并复用同一次分页扫描提供阶段边界与步骤切片；Plan 卡片标题统一采用耗时前置与 `·` 分隔（如 `12s · 3 Steps (Read×2, Shell×1) · Edit task-steps.ts`、`18s · 3 Steps (Read×2, Shell×1)`），超过 3 类动作按次数取前 3 并以 `…` 省略（含 `Bg` / `Shell` 标签，不计 `Thinking`/`todo` 与错误计数，完成态无 `Done` 前缀）。
 - [SlackAdapter](../server/channels/slack/index.ts) 新增 `startTaskStream` / `updateTaskStream` / `finishTaskStream`（`chat.startStream(task_display_mode: "plan")` + `chat.appendStream(chunks)` + `chat.stopStream(chunks)`，按需附带 `recipient_team_id` / `recipient_user_id`，不与顶层 `markdown_text` 混传；含 8.5 分钟超时与 48 步上限主动切流，原生流不可用时自动降级回 `⏳` 占位 + `chat.update`）。
 - [SlackAdapter](../server/channels/slack/index.ts) 开启 `reactions: true`，实现 `addReaction` / `removeReaction`（`reactions.add` / `reactions.remove`，幂等忽略 `already_reacted` / `no_reaction`，缺失 `reactions:write` 给出明确提示）。
-- [ProgressSink](../server/progress.ts) 与 [Bridge](../server/bridge.ts) 接入 2 秒步进轮询（仅步骤或 5 秒耗时变化时写入）、阶段性回复封口当前 Plan 卡片并无缝续开下一张卡片、最终回答直接合入末张卡片 `stopStream`（无步骤直出答复省略空 Plan 标题）；任务开始时给触发用户消息贴 `eyes`（👀），完成换成 `white_check_mark`（✅），失败换成 `x`（❌），超时进入 deferred 保留 `eyes` 至补发完成再换 `white_check_mark`；纯 `!m` 查询/切换不贴 Emoji，反应接口失败不阻断回复送达。
+- [ProgressSink](../server/progress.ts) 与 [Bridge](../server/bridge.ts) 接入 2 秒步进轮询（仅步骤或 5 秒耗时变化时写入）、阶段性回复封口当前 Plan 卡片并无缝续开下一张卡片（续开标题同步采用 `${elapsedSeconds}s · Continuing...`）、最终回答直接合入末张卡片 `stopStream`（无步骤直出答复省略空 Plan 标题）；任务开始时给触发用户消息贴 `eyes`（👀），完成换成 `white_check_mark`（✅），失败换成 `x`（❌），超时进入 deferred 保留 `eyes` 至补发完成再换 `white_check_mark`；纯 `!m` 查询/切换不贴 Emoji，反应接口失败不阻断回复送达。
 - 验证：新增 [tests/task-steps.test.ts](../tests/task-steps.test.ts)、[tests/task-stream-bridge.test.ts](../tests/task-stream-bridge.test.ts) 与 [tests/channels/slack.test.ts](../tests/channels/slack.test.ts) 4 项单测并纳入默认 `npm test`（双侧 `npm run typecheck`、`npm test` 206/206、`check:package`、`check:runtime`、脱敏与文档链接守卫、`git diff --check` 全绿）。
 
 ### Slack 后台完成通知与续跑卡片

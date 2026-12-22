@@ -331,7 +331,7 @@ test("Slack 原生任务流 + Emoji：eyes 立即贴上，2 秒步进推送英�
   await eventually(() => h.calls.some((c) => c.method === "chat.appendStream"));
   const firstAppend = h.calls.find((c) => c.method === "chat.appendStream")!;
   assert.deepEqual(firstAppend.body.chunks, [
-    { type: "plan_update", title: "Working (1/2) · 2s" },
+    { type: "plan_update", title: "2s · 1 Step (Read×1) · Read server/bridge.ts" },
     { type: "task_update", id: "reasoning:2", title: "Thinking", status: "complete" },
     { type: "task_update", id: "tool:c1", title: "Read server/bridge.ts", status: "in_progress" },
   ]);
@@ -361,7 +361,7 @@ test("Slack 原生任务流 + Emoji：eyes 立即贴上，2 秒步进推送英�
   assert.deepEqual(stopCall.body.chunks, [
     { type: "task_update", id: "tool:c1", title: "Read server/bridge.ts", status: "complete" },
     { type: "task_update", id: "tool:c2", title: "Run command: npm test", status: "complete", output: "exit code 0" },
-    { type: "plan_update", title: "Completed 3 steps · 2s" },
+    { type: "plan_update", title: "2s · 2 Steps (Read×1, Shell×1)" },
     { type: "markdown_text", text: "全部检查通过！" },
   ]);
 
@@ -410,14 +410,14 @@ test("阶段性回复与原生任务流衔接：阶段封口卡片 #1 并带阶�
   const stop1 = h.calls.find((c) => c.method === "chat.stopStream" && c.body.ts === "1700000101.000100")!;
   assert.deepEqual(stop1.body.chunks, [
     { type: "task_update", id: "tool:c1", title: "Read server/progress.ts", status: "complete" },
-    { type: "plan_update", title: "Completed 1 step · 2s" },
+    { type: "plan_update", title: "2s · 1 Step (Read×1)" },
     { type: "markdown_text", text: "先看完了 progress.ts，接下来跑测试。" },
   ]);
 
   // Card #2 received only the post-stage tool (bash).
   const append2 = h.calls.find((c) => c.method === "chat.appendStream" && c.body.ts === "1700000102.000100")!;
   assert.deepEqual(append2.body.chunks, [
-    { type: "plan_update", title: "Working (0/1) · 2s" },
+    { type: "plan_update", title: "2s · 1 Step (Shell×1) · Run command: npm test" },
     { type: "task_update", id: "tool:c2", title: "Run command: npm test", status: "in_progress" },
   ]);
 
@@ -434,7 +434,7 @@ test("阶段性回复与原生任务流衔接：阶段封口卡片 #1 并带阶�
   const stop2 = h.calls.find((c) => c.method === "chat.stopStream" && c.body.ts === "1700000102.000100")!;
   assert.deepEqual(stop2.body.chunks, [
     { type: "task_update", id: "tool:c2", title: "Run command: npm test", status: "complete", output: "exit code 0" },
-    { type: "plan_update", title: "Completed 1 step · 2s" },
+    { type: "plan_update", title: "2s · 1 Step (Shell×1)" },
     { type: "markdown_text", text: "测试全绿！" },
   ]);
   assert.equal(h.state.job("1700000000.000100")?.reaction, "done");
@@ -553,7 +553,7 @@ test("任务失败时：运行中步骤标 error 并收口任务流，Emoji 从 
   const stopCall = h.calls.find((c) => c.method === "chat.stopStream")!;
   assert.deepEqual(stopCall.body.chunks, [
     { type: "task_update", id: "tool:c1", title: "Run command: false", status: "error" },
-    { type: "plan_update", title: "Failed (0/1) · 2s" },
+    { type: "plan_update", title: "2s · Failed · 1 Step (Shell×1)" },
   ]);
   assert.deepEqual(
     h.calls.filter((c) => c.method === "reactions.add").map((c) => c.body.name),
